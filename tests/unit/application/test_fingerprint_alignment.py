@@ -225,7 +225,7 @@ class TestFingerprintIntegrity:
         monkeypatch.setattr(
             "akin_video_finder.application.perceptual_match.extract_gray_frames", fake_extract
         )
-        service._detect_crop = lambda file_row, duration: None  # type: ignore[method-assign]
+        service._detect_crop = lambda file_row, duration, cancellation_token=None: None  # type: ignore[method-assign]
 
         fp, error = service._extract_fingerprint(_file(1))
 
@@ -249,7 +249,7 @@ class TestFingerprintIntegrity:
         monkeypatch.setattr(
             "akin_video_finder.application.perceptual_match.extract_gray_frames", fake_extract
         )
-        service._detect_crop = lambda file_row, duration: None  # type: ignore[method-assign]
+        service._detect_crop = lambda file_row, duration, cancellation_token=None: None  # type: ignore[method-assign]
 
         fp, error = service._extract_fingerprint(_file(1))
 
@@ -271,7 +271,7 @@ class TestFingerprintIntegrity:
         monkeypatch.setattr(
             "akin_video_finder.application.perceptual_match.extract_gray_frames", fake_extract
         )
-        service._detect_crop = lambda file_row, duration: None  # type: ignore[method-assign]
+        service._detect_crop = lambda file_row, duration, cancellation_token=None: None  # type: ignore[method-assign]
 
         fp, error = service._extract_fingerprint(_file(1))
 

@@ -1,7 +1,7 @@
-"""The Ignored-pairs dialog: what it costs to open, and undoing in bulk.
+"""The Hidden-pairs dialog: what it costs to open, and undoing in bulk.
 
-A few thousand dismissals is an ordinary library after one wrong "Dismiss all
-shown", and this dialog is the way back. It used to carry a QPushButton per
+A few thousand dismissals is an ordinary library after one wrong "Hide all
+matching", and this dialog is the way back. It used to carry a QPushButton per
 row — 170 ms to build, another 300 ms to lay out — and offered only
 one-at-a-time undo, so the way back was a few thousand clicks.
 """
@@ -20,7 +20,11 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
-from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
+from akin_video_finder.persistence.repository import (  # noqa: E402
+    DISMISS_REASON_FALSE_POSITIVE,
+    DISMISS_REASON_KEEP_DUPLICATES,
+    DatabaseRepository,
+)
 
 STAMPS = json.dumps([0.0, 10.0, 20.0])
 
@@ -64,10 +68,14 @@ def library(tmp_path, qapp):
         repo.create_pair_comparison(
             scan_id, ids[first], ids[second], "v1", "POSSIBLE", match, shift, 12
         )
-    for first, second, *_rest in edges:
-        repo.dismiss_pair(str(root / first).lower(), str(root / second).lower())
+    for first, second, reason in (
+        ("a.mp4", "b.mp4", DISMISS_REASON_KEEP_DUPLICATES),
+        ("a.mp4", "c.mp4", DISMISS_REASON_FALSE_POSITIVE),
+        ("b.mp4", "c.mp4", None),
+    ):
+        repo.dismiss_pair(str(root / first).lower(), str(root / second).lower(), reason=reason)
     # Two batches an hour apart, the way real use leaves them: one wrong
-    # "Dismiss all shown" is one timestamp, and undoing it means finding it
+    # "Hide all matching" is one timestamp, and undoing it means finding it
     for first, second, when in (
         ("a.mp4", "b.mp4", "2026-11-12T05:35:00"),
         ("a.mp4", "c.mp4", "2026-11-12T05:35:00"),
@@ -98,8 +106,8 @@ def library(tmp_path, qapp):
     repo.close()
 
 
-def _dialog(window) -> gui_app.DismissedDialog:
-    dlg = gui_app.DismissedDialog(window)
+def _dialog(window) -> gui_app.HiddenPairsDialog:
+    dlg = gui_app.HiddenPairsDialog(window)
     return dlg
 
 
@@ -110,8 +118,35 @@ def test_a_row_carries_no_widget(library) -> None:
 
     assert dlg.table.rowCount() == 3
     for row in range(dlg.table.rowCount()):
-        assert dlg.table.cellWidget(row, 4) is None
-        assert dlg.table.item(row, 4).text() == "Show again"
+        assert dlg.table.cellWidget(row, 5) is None
+        assert dlg.table.item(row, 5).text() == "Show again"
+
+
+def test_the_reason_column_names_the_recorded_choice(library) -> None:
+    _open, _repo, _ids, _root = library
+    dlg = _dialog(_open())
+
+    reasons = {dlg.table.item(row, 3).text() for row in range(dlg.table.rowCount())}
+    assert reasons == {"Kept duplicates", "False positive", "Not recorded"}
+
+
+def test_the_reason_filter_selects_one_reason(library) -> None:
+    _open, _repo, _ids, _root = library
+    dlg = _dialog(_open())
+    assert len(dlg._visible_items()) == 3
+
+    index = dlg._reason_filter.findData(DISMISS_REASON_KEEP_DUPLICATES)
+    dlg._reason_filter.setCurrentIndex(index)
+
+    visible = dlg._visible_items()
+    assert len(visible) == 1
+    assert visible[0]["reason"] == DISMISS_REASON_KEEP_DUPLICATES
+    assert "1" in dlg._undo_shown.text()
+
+    dlg._reason_filter.setCurrentIndex(dlg._reason_filter.findData("none"))
+    visible = dlg._visible_items()
+    assert len(visible) == 1
+    assert visible[0]["reason"] is None
 
 
 def test_undoing_one_row_removes_it_and_its_dismissal(library) -> None:
@@ -120,7 +155,7 @@ def test_undoing_one_row_removes_it_and_its_dismissal(library) -> None:
     dlg = _dialog(win)
     before = len(win.dismissed)
 
-    dlg._on_cell_clicked(0, 4)
+    dlg._on_cell_clicked(0, 5)
 
     assert dlg.table.rowCount() == 2
     assert len(dlg._row_items) == 2
@@ -174,13 +209,13 @@ def test_the_filter_decides_what_all_shown_means(library) -> None:
     assert not dlg._undo_shown.isEnabled()
 
 
-def test_the_filter_matches_the_ignored_date(library) -> None:
+def test_the_filter_matches_the_hidden_date(library) -> None:
     """The filter has to accept the date exactly as the column shows it."""
     _open, _repo, _ids, _root = library
     dlg = _dialog(_open())
     assert len(dlg._visible_items()) == 3
     # Rows come newest first, so this one is from the earlier batch
-    shown = dlg.table.item(1, 3).text()
+    shown = dlg.table.item(1, 4).text()
 
     dlg._filter.setText(shown)
     assert len(dlg._visible_items()) == 2
@@ -200,9 +235,9 @@ def test_clicking_the_date_filters_to_that_batch(library) -> None:
     """One click isolates the batch that shares a timestamp."""
     _open, _repo, _ids, _root = library
     dlg = _dialog(_open())
-    newest = dlg.table.item(0, 3).text()
+    newest = dlg.table.item(0, 4).text()
 
-    dlg._on_cell_clicked(0, 3)
+    dlg._on_cell_clicked(0, 4)
 
     assert dlg._filter.text() == newest
     assert len(dlg._visible_items()) == 1
@@ -222,13 +257,13 @@ def test_the_bulk_buttons_follow_the_selection(library) -> None:
     assert "2" in dlg._undo_selected.text()
 
 
-def test_no_ignored_pairs_says_so_instead_of_an_empty_table(library) -> None:
+def test_no_hidden_matches_says_so_instead_of_an_empty_table(library) -> None:
     """An empty table with headers and a live filter reads as broken."""
     _open, _repo, _ids, _root = library
     dlg = _dialog(_open())
     dlg._undismiss_many(list(dlg._row_items))
 
-    assert dlg._hint.text() == "No ignored pairs — pairs you ignore in Results appear here."
+    assert dlg._hint.text() == "No hidden matches — matches you hide in Results appear here."
     assert dlg._hint.isHidden() is False
     assert dlg.table.isHidden() is True
     assert dlg._filter.isHidden() is True
@@ -246,14 +281,14 @@ def test_a_filter_without_matches_says_no_matches(library) -> None:
     assert not dlg._undo_shown.isEnabled()
 
 
-def test_the_bulk_button_count_is_grammatical_for_one_pair(library) -> None:
-    """The dialog can hold exactly one row; "Show all 1 pairs…" read as a bug."""
+def test_the_bulk_button_count_is_grammatical_for_one_match(library) -> None:
+    """The dialog can hold exactly one row; "Show all 1 matches…" read as a bug."""
     _open, _repo, _ids, _root = library
     dlg = _dialog(_open())
-    newest = dlg.table.item(0, 3).text()
+    newest = dlg.table.item(0, 4).text()
 
     dlg._filter.setText(newest)
 
     assert dlg._visible_items()
     assert len(dlg._visible_items()) == 1
-    assert dlg._undo_shown.text() == "Show all 1 pair…"
+    assert dlg._undo_shown.text() == "Show all 1 match…"

@@ -4,6 +4,7 @@ Frames are extracted via FFmpeg as small grayscale raw images, keeping the
 pipeline dependency-free (no OpenCV/Pillow required).
 """
 
+import contextlib
 import ctypes
 import logging
 import math
@@ -17,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from akin_video_finder.core.models import CancellationToken, ScanInterruptedError
 from akin_video_finder.metadata.process import kill_process_tree
 
 logger = logging.getLogger(__name__)
@@ -125,7 +127,11 @@ def ffmpeg_pathological(path: str) -> bool:
     return os.path.normcase(path) in _ffmpeg_pathological
 
 
-def run_ffmpeg_bounded(args: list[str], timeout_seconds: int) -> subprocess.CompletedProcess[bytes]:
+def run_ffmpeg_bounded(
+    args: list[str],
+    timeout_seconds: int,
+    cancellation_token: CancellationToken | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     """subprocess.run with a timeout plus a per-process memory ceiling.
 
     Kills the child once *its own* RSS exceeds ``ffmpeg_mem_cap_bytes()`` —
@@ -134,6 +140,10 @@ def run_ffmpeg_bounded(args: list[str], timeout_seconds: int) -> subprocess.Comp
     extraction failure. Nothing here looks at system-wide memory: deciding
     what the machine can afford is the OS's job, and a free-RAM floor made
     the app kill healthy work whenever the machine was busy.
+
+    A pause or cancel of *cancellation_token* kills the child immediately
+    and raises :class:`ScanInterruptedError`, so the unit is retried after a
+    resume rather than recorded as a failed extraction.
     """
     creationflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
     proc = subprocess.Popen(
@@ -159,28 +169,36 @@ def run_ffmpeg_bounded(args: list[str], timeout_seconds: int) -> subprocess.Comp
     t_err = threading.Thread(target=_drain, args=(proc.stderr, err_parts), daemon=True)
     t_out.start()
     t_err.start()
-    deadline = time.monotonic() + timeout_seconds
-    handle = getattr(proc, "_handle", None)
-    can_watch = sys.platform == "win32" and handle
-    cap = ffmpeg_mem_cap_bytes()  # read once per child, cached inside
-    while proc.poll() is None:
-        if time.monotonic() > deadline:
-            kill_process_tree(proc)
-            raise subprocess.TimeoutExpired(args, timeout_seconds)
-        if can_watch and _working_set_bytes(handle or 0) > cap:
-            # This child's own runaway growth, and nothing else. The file is
-            # remembered as heavy so later passes feed it smaller batches;
-            # system pressure must never get a file condemned that way.
-            for i, a in enumerate(args):
-                if a == "-i" and i + 1 < len(args):
-                    _ffmpeg_pathological.add(os.path.normcase(args[i + 1]))
-            logger.warning(f"ffmpeg exceeded {cap / 1024**3:.1f}GB RSS — killed")
-            kill_process_tree(proc)
-            break
-        time.sleep(_FFMPEG_POLL_INTERVAL_S)
-    proc.wait()
-    t_out.join(timeout=5)
-    t_err.join(timeout=5)
+    guard = (
+        cancellation_token.watch_interrupt(lambda: kill_process_tree(proc))
+        if cancellation_token is not None
+        else contextlib.nullcontext()
+    )
+    with guard as watch:
+        deadline = time.monotonic() + timeout_seconds
+        handle = getattr(proc, "_handle", None)
+        can_watch = sys.platform == "win32" and handle
+        cap = ffmpeg_mem_cap_bytes()  # read once per child, cached inside
+        while proc.poll() is None:
+            if time.monotonic() > deadline:
+                kill_process_tree(proc)
+                raise subprocess.TimeoutExpired(args, timeout_seconds)
+            if can_watch and _working_set_bytes(handle or 0) > cap:
+                # This child's own runaway growth, and nothing else. The file is
+                # remembered as heavy so later passes feed it smaller batches;
+                # system pressure must never get a file condemned that way.
+                for i, a in enumerate(args):
+                    if a == "-i" and i + 1 < len(args):
+                        _ffmpeg_pathological.add(os.path.normcase(args[i + 1]))
+                logger.warning(f"ffmpeg exceeded {cap / 1024**3:.1f}GB RSS — killed")
+                kill_process_tree(proc)
+                break
+            time.sleep(_FFMPEG_POLL_INTERVAL_S)
+        proc.wait()
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+    if watch is not None and watch.interrupted:
+        raise ScanInterruptedError(f"FFmpeg interrupted: {args}")
     return subprocess.CompletedProcess(
         args, proc.returncode, b"".join(out_parts), b"".join(err_parts)
     )
@@ -277,6 +295,7 @@ def _probe_crop_box(
     ffmpeg_path: str = "ffmpeg",
     timeout_seconds: int = 30,
     window_seconds: float = _CROP_PROBE_WINDOW_SECONDS,
+    cancellation_token: CancellationToken | None = None,
 ) -> tuple[int, int, int, int] | None:
     """Run one cropdetect window and return its union crop box."""
     args = [
@@ -304,12 +323,20 @@ def _probe_crop_box(
             if hasattr(subprocess, "CREATE_NO_WINDOW")
             else 0,
         )
-        try:
-            _, stderr = proc.communicate(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            kill_process_tree(proc)
-            logger.warning(f"cropdetect timed out for {file_path}")
-            return None
+        guard = (
+            cancellation_token.watch_interrupt(lambda: kill_process_tree(proc))
+            if cancellation_token is not None
+            else contextlib.nullcontext()
+        )
+        with guard as watch:
+            try:
+                _, stderr = proc.communicate(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                kill_process_tree(proc)
+                logger.warning(f"cropdetect timed out for {file_path}")
+                return None
+        if watch is not None and watch.interrupted:
+            raise ScanInterruptedError(f"Crop detection interrupted for {file_path}")
     except OSError as e:
         logger.warning(f"cropdetect failed for {file_path}: {e}")
         return None
@@ -356,6 +383,7 @@ def detect_crop(
     timeout_seconds: int = 30,
     frame_width: int | None = None,
     frame_height: int | None = None,
+    cancellation_token: CancellationToken | None = None,
 ) -> str | None:
     """Detect letterbox/pillarbox bars at three timeline offsets.
 
@@ -385,6 +413,7 @@ def detect_crop(
         _crop_start(_CROP_PROBE_FRACTION, duration_seconds),
         ffmpeg_path=ffmpeg_path,
         timeout_seconds=timeout_seconds,
+        cancellation_token=cancellation_token,
     )
     if center is None or _crop_covers_frame(center, frame_width, frame_height):
         return None
@@ -398,6 +427,7 @@ def detect_crop(
             _crop_start(fraction, duration_seconds),
             ffmpeg_path=ffmpeg_path,
             timeout_seconds=timeout_seconds,
+            cancellation_token=cancellation_token,
         )
         for fraction in _CROP_CONFIRM_FRACTIONS
     ]
@@ -412,6 +442,52 @@ def detect_crop(
         return None
     w, h, x, y = center
     return f"crop={w}:{h}:{x}:{y}"
+
+
+def extract_frame_png(
+    file_path: Path,
+    timestamp_seconds: float,
+    ffmpeg_path: str = "ffmpeg",
+    timeout_seconds: int = 60,
+) -> bytes | None:
+    """Extract one full-resolution frame as PNG bytes.
+
+    This is the review lightbox path, not the matching path: no scaling and
+    no grayscale conversion, because the point is to see the real pixels at
+    the source resolution. The caller displays it and releases it; nothing is
+    written to the database.
+    """
+    args = [
+        ffmpeg_path,
+        "-v",
+        "error",
+        "-ss",
+        f"{max(0.0, timestamp_seconds):.3f}",
+        "-i",
+        str(file_path),
+        "-map",
+        "0:V:0",
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-",
+    ]
+    try:
+        result = run_ffmpeg_bounded(args, timeout_seconds)
+    except subprocess.TimeoutExpired:
+        logger.warning(
+            f"FFmpeg full-frame extraction timed out: {file_path} @ {timestamp_seconds}s"
+        )
+        return None
+    except OSError as e:
+        logger.error(f"FFmpeg full-frame extraction failed for {file_path}: {e}")
+        return None
+    if result.returncode != 0 or not result.stdout:
+        return None
+    return result.stdout
 
 
 def extract_gray_frame(
@@ -484,6 +560,7 @@ def extract_gray_frames(
     width: int = 16,
     height: int = 16,
     crop: str | None = None,
+    cancellation_token: CancellationToken | None = None,
 ) -> list[bytes | None]:
     """Extract frames at many timestamps in a single FFmpeg process.
 
@@ -546,7 +623,7 @@ def extract_gray_frames(
                     str(out),
                 ]
             try:
-                run_ffmpeg_bounded(args, timeout)
+                run_ffmpeg_bounded(args, timeout, cancellation_token=cancellation_token)
             except (subprocess.TimeoutExpired, OSError) as e:
                 logger.warning(f"Batch frame extraction failed for {file_path}: {e}")
                 return 0
@@ -612,6 +689,7 @@ def extract_gray_window(
     height: int = 32,
     ffmpeg_path: str = "ffmpeg",
     timeout_seconds: int | None = None,
+    cancellation_token: CancellationToken | None = None,
 ) -> list[bytes]:
     """Decode one contiguous window into evenly spaced gray frames.
 
@@ -663,7 +741,7 @@ def extract_gray_window(
     # long one is not cut off mid-pass
     timeout = max(timeout_seconds if timeout_seconds else 60, int(window_seconds * 3), 30)
     try:
-        result = run_ffmpeg_bounded(args, timeout)
+        result = run_ffmpeg_bounded(args, timeout, cancellation_token=cancellation_token)
     except (subprocess.TimeoutExpired, OSError) as e:
         logger.warning(f"Window extraction failed for {file_path}: {e}")
         return []

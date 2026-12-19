@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from akin_video_finder.core.models import CancellationToken, ProgressEvent
+from akin_video_finder.core.models import CancellationToken, ProgressEvent, ScanInterruptedError
 from akin_video_finder.persistence.repository import DatabaseRepository
 
 logger = logging.getLogger(__name__)
@@ -25,17 +25,35 @@ CLASS_EXACT = "EXACT"
 EXACT_ALGORITHM_VERSION = "sha256-pair-v1"
 
 
-def compute_file_sha256(path: Path) -> str:
+_HASH_CHUNK_BYTES = 1024 * 1024
+
+
+def compute_file_sha256(path: Path, cancellation_token: CancellationToken | None = None) -> str:
     """Compute the complete SHA-256 digest of a file.
+
+    The read runs in chunks and checks *cancellation_token* between them, so
+    a pause or stop abandons a multi-gigabyte hash without waiting for EOF.
 
     Args:
         path: File path.
+        cancellation_token: Token whose pause or cancel abandons the hash.
 
     Returns:
         Hex-encoded SHA-256 digest.
+
+    Raises:
+        ScanInterruptedError: If a pause or cancel landed while hashing.
     """
+    hasher = hashlib.sha256()
     with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+        while True:
+            if cancellation_token is not None and cancellation_token.is_interrupted():
+                raise ScanInterruptedError(f"Hashing interrupted for {path}")
+            chunk = f.read(_HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 @dataclass
@@ -115,6 +133,8 @@ class ExactMatchService:
         completed = 0
         for group in candidates:
             for file_row in group:
+                if cancellation_token:
+                    cancellation_token.wait_if_paused()
                 if cancellation_token and cancellation_token.is_cancelled():
                     self.repository.commit()
                     return result
@@ -130,7 +150,18 @@ class ExactMatchService:
                     )
                 )
 
-                digest = self._hash_file(file_row, result)
+                while True:
+                    try:
+                        digest = self._hash_file(file_row, result, cancellation_token)
+                        break
+                    except ScanInterruptedError:
+                        if cancellation_token is None:
+                            raise
+                        # Pause holds here; resume re-runs the same file.
+                        cancellation_token.wait_if_paused()
+                        if cancellation_token.is_cancelled():
+                            self.repository.commit()
+                            return result
                 if digest is not None:
                     by_hash.setdefault(digest, []).append(file_row)
 
@@ -163,7 +194,12 @@ class ExactMatchService:
         self.repository.commit()
         return result
 
-    def _hash_file(self, file_row: dict[str, Any], result: ExactMatchResult) -> str | None:
+    def _hash_file(
+        self,
+        file_row: dict[str, Any],
+        result: ExactMatchResult,
+        cancellation_token: CancellationToken | None = None,
+    ) -> str | None:
         """Hash a file, reusing the cache when file identity is unchanged."""
         cached = self.repository.get_exact_hash(file_row["id"])
         if (
@@ -176,7 +212,9 @@ class ExactMatchService:
             return str(cached["sha256"])
 
         try:
-            digest = compute_file_sha256(Path(file_row["original_path"]))
+            digest = compute_file_sha256(
+                Path(file_row["original_path"]), cancellation_token
+            )
         except OSError as e:
             error_msg = f"Hash failed for {file_row['original_path']}: {e}"
             logger.error(error_msg)

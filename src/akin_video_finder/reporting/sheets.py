@@ -13,13 +13,65 @@ import time
 from pathlib import Path
 from typing import Any
 
-from akin_video_finder.metadata.frames import run_ffmpeg_bounded, signature_timestamps
+from akin_video_finder.metadata.frames import (
+    ffmpeg_pathological,
+    run_ffmpeg_bounded,
+    signature_timestamps,
+)
 
 logger = logging.getLogger(__name__)
 
 SHEET_COLUMNS = 4
 SHEET_ROWS = 3
 SHEET_TILE_WIDTH = 320
+# One process per row: four seeked inputs, four independent tile files. The
+# old four-input batch mapped the quartet straight into xstack, so one stalled
+# seek lost the whole sheet. Separate outputs keep the survivors and let the
+# holes be retried one at a time.
+SHEET_TILE_BATCH = SHEET_COLUMNS
+
+
+def contact_sheet_timestamps(
+    duration_seconds: float,
+    columns: int = SHEET_COLUMNS,
+    rows: int = SHEET_ROWS,
+) -> list[float]:
+    """The timestamp of every tile in a contact sheet, in reading order.
+
+    The sheet renderer is the source of truth: the full-size frame overlay
+    must open the same moments the user clicked, not a guess made from the
+    tile's position. Keep this function shared by both paths.
+    """
+    tiles = columns * rows
+    if duration_seconds > 0:
+        positions = signature_timestamps(duration_seconds, max(1, tiles - 4))[:tiles]
+    else:
+        positions = [0.0] * tiles
+    if len(positions) < tiles:
+        positions.extend([positions[-1] if positions else 0.0] * (tiles - len(positions)))
+    return [float(value) for value in positions]
+
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def _tile_is_complete(path: Path) -> bool:
+    """True when a tile is a whole PNG, not a file cut off by a kill.
+
+    A batch timeout can leave a partially written output behind. Handing
+    that to xstack fails the whole compose, so an incomplete tile counts as
+    missing and is retried or filled from a sibling.
+    """
+    try:
+        if path.stat().st_size < 16:
+            return False
+        with path.open("rb") as handle:
+            head = handle.read(8)
+            handle.seek(-8, 2)
+            tail = handle.read(8)
+    except OSError:
+        return False
+    return head == PNG_SIGNATURE and b"IEND" in tail
 
 
 def generate_contact_sheet(
@@ -32,36 +84,35 @@ def generate_contact_sheet(
     rows: int = SHEET_ROWS,
     tile_width: int = SHEET_TILE_WIDTH,
     tile_height: int = 180,
+    tile_batch_size: int = SHEET_TILE_BATCH,
 ) -> bool:
     """Render a tiled contact-sheet JPEG for a video file.
 
-    One FFmpeg per tile, each with its own fast input seek (-ss), then an
-    xstack to compose the grid — far faster than decoding the whole file
-    for every sample, and one seek at a time keeps peak memory at a single
-    demuxer. Tiles are letterboxed to a fixed size so mixed aspect ratios
-    stack cleanly.
+    Tiles are extracted in batches of four, one input per seeked FFmpeg
+    stream inside a single process, and composed with xstack. A batch writes
+    one PNG per tile, so a stalled seek leaves the other three files usable;
+    the holes are retried one input at a time. That keeps the failure
+    isolation that made single-tile renders safe while removing most process
+    spawns, which dominate a sheet on ordinary files.
 
-    Tiles used to be rendered four inputs to a process. That saved three
-    spawns per sheet and cost the sheet whenever one of the four seeks
-    stalled: the batch died at the cap and took the other three tiles with
-    it (81 timeouts in one library's log). Each tile now has its own call
-    and its own share of the budget, so a slow sample loses one tile — which
-    is then filled from a sibling — instead of the whole preview.
+    Tiles used to be rendered one input per process. That guaranteed a slow
+    seek cost only its own tile, but a sheet paid thirteen process starts and
+    a dozen PNG decodes. A real library's sheets took 4-8 seconds each, and
+    a 4K x265 file could spend 30-40 seconds. Four-input batches measured
+    about twice as fast on 640x360, 1080p and 4K x265 fixtures without
+    coupling the tiles into one output.
 
     Args:
-        timeout_seconds: Allowance for the whole render. Individual tiles
-            get a slice of it, and the xstack composes with what is left.
+        timeout_seconds: Allowance for the whole render. Each batch gets a
+            slice of it, and the xstack composes with what is left.
+        tile_batch_size: Tiles extracted per FFmpeg process. A file already
+            marked memory-heavy by an earlier pass falls back to one.
 
     Returns:
         True when a sheet image was written.
     """
     tiles = columns * rows
-    if duration_seconds > 0:
-        positions = signature_timestamps(duration_seconds, tiles - 4)[:tiles]
-    else:
-        positions = [0.0] * tiles
-    if len(positions) < tiles:
-        positions.extend([positions[-1]] * (tiles - len(positions)))
+    positions = contact_sheet_timestamps(duration_seconds, columns, rows)
 
     # No cropdetect pass — it cost a whole extra ffmpeg seek+decode per
     # file; tiles keep any letterbox bars the source has (still useful
@@ -74,24 +125,94 @@ def generate_contact_sheet(
         "format=yuvj420p"
     )
 
-    # One FFmpeg per tile, one input at a time. Batching saved spawns but
-    # tied four seeks on the same file together: one stalled seek asserted
-    # over the whole sheet. Sequential is also the lightest on memory — the
-    # batching existed to keep a dozen demuxers from piling up.
+    batch_size = max(1, min(tile_batch_size, tiles))
+    if ffmpeg_pathological(str(file_path)):
+        batch_size = 1
+
     tmp_dir = Path(tempfile.mkdtemp(prefix="vd_sheet_"))
     tile_paths = [tmp_dir / f"t{i}.png" for i in range(tiles)]
     tmp_path = output_path.with_name(output_path.name + ".tmp.jpg")
     try:
-        # One budget for the whole render. A tile that cannot produce a
-        # frame inside its slice is dropped rather than allowed to spend
+        # One budget for the whole render. A batch that cannot produce its
+        # tiles inside its slice is dropped rather than allowed to spend
         # everything and leave the sheet unfinished
         deadline = time.monotonic() + timeout_seconds
         tile_budget = max(5.0, timeout_seconds / 3)
-        for index, position in enumerate(positions):
+        # A single stalled batch may use at most half the sheet's allowance,
+        # so the remaining rows still get a turn and the holes can be retried
+        batch_budget = max(5.0, timeout_seconds / 2)
+        missing: list[int] = []
+        base = 0
+        while base < tiles:
+            # A batch that trips the RSS ceiling marks the file pathological
+            # inside run_ffmpeg_bounded; the remaining rows go one input at a
+            # time instead of paying the same kill again
+            if batch_size > 1 and ffmpeg_pathological(str(file_path)):
+                batch_size = 1
+            remaining = deadline - time.monotonic()
+            if remaining <= 1.0:
+                missing.extend(range(base, tiles))
+                logger.warning(
+                    f"Contact sheet ran out of time after {base} of {tiles} tiles for {file_path}"
+                )
+                break
+            indexes = list(range(base, min(base + batch_size, tiles)))
+            args = [ffmpeg_path, "-v", "error", "-y"]
+            for index in indexes:
+                args += [
+                    # Decode to the exact sample, not the nearest keyframe. The
+                    # full-size frame overlay opens the same timestamp; keyframe
+                    # snapping made the two cards show different moments for the
+                    # same content, and made a clicked tile open a different frame
+                    # than the tile displayed. Preview sheets pay a little more
+                    # decode time for that consistency.
+                    "-ss",
+                    f"{positions[index]:.3f}",
+                    "-i",
+                    str(file_path),
+                ]
+            # 0:V, not 0:v — "0:v" is every video stream, and a file with
+            # embedded cover art has two. Mapping both asked the image
+            # muxer for two outputs from one path and it wrote neither.
+            filters = ";".join(
+                f"[{i}:V:0]{scale_pad}[v{i}]" for i in range(len(indexes))
+            )
+            args += ["-filter_complex", filters]
+            for slot, index in enumerate(indexes):
+                args += [
+                    "-map",
+                    f"[v{slot}]",
+                    "-frames:v",
+                    "1",
+                    str(tile_paths[index]),
+                ]
+            try:
+                result = run_ffmpeg_bounded(
+                    args, int(max(5.0, min(remaining, batch_budget)))
+                )
+                if result.returncode != 0 and not any(
+                    tile_paths[index].exists() for index in indexes
+                ):
+                    logger.warning(
+                        f"Contact sheet batch {base} failed for {file_path}: "
+                        f"{result.stderr.decode(errors='replace')[:200]}"
+                    )
+            except (subprocess.TimeoutExpired, OSError) as e:
+                logger.warning(
+                    f"Contact sheet batch {base} failed for {file_path}: {e}"
+                )
+            for index in indexes:
+                if not _tile_is_complete(tile_paths[index]):
+                    missing.append(index)
+            base += len(indexes)
+
+        # Holes get a second chance as single-input processes with what is
+        # left of the allowance — the failure isolation of the old renderer
+        for index in missing:
             remaining = deadline - time.monotonic()
             if remaining <= 1.0:
                 logger.warning(
-                    f"Contact sheet ran out of time after {index} of {tiles} tiles for {file_path}"
+                    f"Contact sheet ran out of time retrying tile {index} for {file_path}"
                 )
                 break
             args = [
@@ -99,22 +220,10 @@ def generate_contact_sheet(
                 "-v",
                 "error",
                 "-y",
-                # A tile only needs a representative frame, not the exact
-                # timestamp: skipping non-keyframes avoids decoding forward
-                # from the keyframe the seek landed on. Preview only —
-                # matching never uses these frames.
-                "-skip_frame",
-                "nokey",
                 "-ss",
-                f"{position:.3f}",
+                f"{positions[index]:.3f}",
                 "-i",
                 str(file_path),
-                # 0:V, not 0:v — "0:v" is every video stream, and a file with
-                # embedded cover art has two. Mapping both asked the image
-                # muxer for two outputs from one path and it wrote neither:
-                # ffmpeg exited 0 with "Output file is empty, nothing was
-                # encoded", so half the previews in a library silently failed
-                # (and batching four such inputs is what then hung to the cap)
                 "-map",
                 "0:V:0",
                 "-frames:v",
@@ -124,17 +233,19 @@ def generate_contact_sheet(
                 str(tile_paths[index]),
             ]
             try:
-                run_ffmpeg_bounded(args, int(max(5.0, min(remaining, tile_budget))))
+                run_ffmpeg_bounded(
+                    args, int(max(5.0, min(remaining, tile_budget)))
+                )
             except (subprocess.TimeoutExpired, OSError) as e:
                 # One lost sample is not a lost sheet: the hole fills from a
                 # sibling below, so carry on with the rest
                 logger.warning(f"Contact sheet tile {index} failed for {file_path}: {e}")
 
-        existing = [p for p in tile_paths if p.exists()]
+        existing = [p for p in tile_paths if _tile_is_complete(p)]
         if not existing:
             return False
         for p in tile_paths:
-            if not p.exists():
+            if not _tile_is_complete(p):
                 shutil.copyfile(existing[0], p)
 
         inputs = "".join(f"[{i}:v]" for i in range(tiles))
@@ -176,5 +287,5 @@ def generate_contact_sheet(
 
 
 def sheet_name(file_row: dict[str, Any]) -> str:
-    """Cache-safe sheet filename: mtime in the name invalidates on change."""
-    return f"file_{file_row['id']}_{file_row['mtime_ns']}.jpg"
+    """Cache-safe sheet filename: mtime and sampler version invalidate it."""
+    return f"file_{file_row['id']}_{file_row['mtime_ns']}_v2.jpg"

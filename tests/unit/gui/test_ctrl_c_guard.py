@@ -14,6 +14,8 @@ from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtGui import QPalette  # noqa: E402
+
 import akin_video_finder.cli.main as cli_main  # noqa: E402
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
@@ -31,6 +33,12 @@ class _FakeApp:
 
     def setWindowIcon(self, icon: Any) -> None:  # noqa: N802 - Qt's spelling
         pass
+
+    def palette(self) -> QPalette:
+        return QPalette()
+
+    def setPalette(self, palette: QPalette) -> None:  # noqa: N802 - Qt's spelling
+        self._palette = palette
 
     def exec(self) -> int:
         return 0

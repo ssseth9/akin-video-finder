@@ -129,12 +129,12 @@ class TestFilters:
     def test_filter_box_ends_after_its_placeholder(self, window):
         win = window()
         # The placeholder is the legend for what the box matches, and the
-        # box is no wider than that legend: the empty track beyond it used
-        # to push Copy away from the filter.
+        # box is no wider than that legend. It can shrink on a narrow window,
+        # so the minimum is below the placeholder cap.
         placeholder = win._log_filter.placeholderText()
         width = win._log_filter.fontMetrics().horizontalAdvance(placeholder)
-        assert win._log_filter.minimumWidth() == win._log_filter.maximumWidth()
         assert width < win._log_filter.maximumWidth() <= width + 60
+        assert win._log_filter.minimumWidth() < win._log_filter.maximumWidth()
 
     def test_the_toolbar_names_errors_and_the_copy_action(self, window):
         win = window()

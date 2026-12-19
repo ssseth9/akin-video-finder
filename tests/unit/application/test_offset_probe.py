@@ -311,7 +311,9 @@ class TestCollectOffsetProbes:
         order: list[tuple[int, int]] = []
 
         def fake_probe(
-            file_long: dict[str, Any], file_short: dict[str, Any]
+            file_long: dict[str, Any],
+            file_short: dict[str, Any],
+            cancellation_token: object = None,
         ) -> tuple[None, bool, dict[str, Any] | None]:
             order.append(tuple(sorted((file_long["id"], file_short["id"]))))
             return None, True, {"kind": "lead"}
@@ -339,7 +341,9 @@ class TestCollectOffsetProbes:
         order: list[tuple[int, int]] = []
 
         def fake_probe(
-            file_long: dict[str, Any], file_short: dict[str, Any]
+            file_long: dict[str, Any],
+            file_short: dict[str, Any],
+            cancellation_token: object = None,
         ) -> tuple[None, bool, dict[str, Any] | None]:
             order.append(tuple(sorted((file_long["id"], file_short["id"]))))
             return None, True, {"kind": "lead"}
@@ -550,7 +554,9 @@ class TestStoredVerdictEvidence:
         probed: list[tuple[int, int]] = []
 
         def fake_probe(
-            file_long: dict[str, Any], file_short: dict[str, Any]
+            file_long: dict[str, Any],
+            file_short: dict[str, Any],
+            cancellation_token: object = None,
         ) -> tuple[None, bool, dict[str, Any] | None]:
             probed.append(tuple(sorted((file_long["id"], file_short["id"]))))
             return None, True, {"kind": "lead"}
@@ -606,7 +612,9 @@ class TestStoredVerdictEvidence:
         probed: list[tuple[int, int]] = []
 
         def fake_probe(
-            file_long: dict[str, Any], file_short: dict[str, Any]
+            file_long: dict[str, Any],
+            file_short: dict[str, Any],
+            cancellation_token: object = None,
         ) -> tuple[None, bool, dict[str, Any] | None]:
             probed.append(tuple(sorted((file_long["id"], file_short["id"]))))
             return None, True, {"kind": "lead"}
@@ -636,7 +644,9 @@ class TestStoredVerdictEvidence:
         probed: list[tuple[int, int]] = []
 
         def fake_probe(
-            file_long: dict[str, Any], file_short: dict[str, Any]
+            file_long: dict[str, Any],
+            file_short: dict[str, Any],
+            cancellation_token: object = None,
         ) -> tuple[None, bool, dict[str, Any] | None]:
             probed.append(tuple(sorted((file_long["id"], file_short["id"]))))
             return None, True, {"kind": "lead"}
@@ -679,7 +689,9 @@ class TestKnownShiftsAreRechecked:
         probed: list[tuple[int, int]] = []
 
         def fake_probe(
-            file_long: dict[str, Any], file_short: dict[str, Any]
+            file_long: dict[str, Any],
+            file_short: dict[str, Any],
+            cancellation_token: object = None,
         ) -> tuple[None, bool, dict[str, Any] | None]:
             probed.append(tuple(sorted((file_long["id"], file_short["id"]))))
             return None, True, {"kind": "lead"}
@@ -701,7 +713,9 @@ class TestKnownShiftsAreRechecked:
         probed: list[tuple[int, int]] = []
 
         def fake_probe(
-            file_long: dict[str, Any], file_short: dict[str, Any]
+            file_long: dict[str, Any],
+            file_short: dict[str, Any],
+            cancellation_token: object = None,
         ) -> tuple[None, bool, dict[str, Any] | None]:
             probed.append(tuple(sorted((file_long["id"], file_short["id"]))))
             return None, True, {"kind": "lead"}
@@ -723,7 +737,9 @@ class TestKnownShiftsAreRechecked:
         probed: list[tuple[int, int]] = []
 
         def fake_probe(
-            file_long: dict[str, Any], file_short: dict[str, Any]
+            file_long: dict[str, Any],
+            file_short: dict[str, Any],
+            cancellation_token: object = None,
         ) -> tuple[None, bool, dict[str, Any] | None]:
             probed.append(tuple(sorted((file_long["id"], file_short["id"]))))
             return None, True, {"kind": "lead"}
@@ -752,7 +768,9 @@ class TestKnownShiftsAreRechecked:
         probed: list[tuple[int, int]] = []
 
         def fake_probe(
-            file_long: dict[str, Any], file_short: dict[str, Any]
+            file_long: dict[str, Any],
+            file_short: dict[str, Any],
+            cancellation_token: object = None,
         ) -> tuple[None, bool, dict[str, Any] | None]:
             probed.append(tuple(sorted((file_long["id"], file_short["id"]))))
             return None, True, {"kind": "lead"}
@@ -773,7 +791,9 @@ class TestKnownShiftsAreRechecked:
         probed: list[tuple[int, int]] = []
 
         def fake_probe(
-            file_long: dict[str, Any], file_short: dict[str, Any]
+            file_long: dict[str, Any],
+            file_short: dict[str, Any],
+            cancellation_token: object = None,
         ) -> tuple[None, bool, dict[str, Any] | None]:
             probed.append(tuple(sorted((file_long["id"], file_short["id"]))))
             return None, True, {"kind": "lead"}
@@ -1006,9 +1026,9 @@ class TestCheckpointBars:
             )
 
         # Distance alone confirmed 5 of 6 and reported the pair; the detail
-        # gate leaves 3, below the four a verdict needs
+        # gate leaves 2 under the 0.12 cap, below the four a verdict needs
         assert count(use_divergence=False) == 5
-        assert count(use_divergence=True) == 3
+        assert count(use_divergence=True) == 2
 
     def test_a_low_correlation_fails_even_with_identical_pixels(self) -> None:
         assert not pm._checkpoint_matches(0.55, 0.01, 0.0, MatchingConfig())

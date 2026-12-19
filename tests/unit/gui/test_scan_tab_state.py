@@ -17,12 +17,15 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import QPoint, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
-from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
+from akin_video_finder.persistence.repository import (
+    DISMISS_REASON_FALSE_POSITIVE,
+    DatabaseRepository,
+)  # noqa: E402
 
 
 @pytest.fixture()
@@ -135,16 +138,16 @@ class TestMatchingControls:
         )
         win = make_window(config)
         assert win.duration_value.text() == "Up to 10%"
-        win.duration_slider.setValue(15)
-        assert win.duration_value.text() == "Up to 7.5%"
-        win.duration_slider.setValue(1)
-        assert win.duration_value.text() == "Up to 0.5%"
-        # 0 means no length difference at all, not "up to 0%"
-        win.duration_slider.setValue(0)
+        win.duration_slider.setValue(92)
+        assert win.duration_value.text() == "Up to 8%"
+        win.duration_slider.setValue(99)
+        assert win.duration_value.text() == "Up to 1%"
+        # 100 is no length difference at all, not "up to 0%"
+        win.duration_slider.setValue(100)
         assert win.duration_value.text() == "Equal"
-        assert win.duration_slider.minimum() == 0
-        # 25% is the gate's top, at half a point per slider unit
-        assert win.duration_slider.maximum() == 50
+        assert win.duration_slider.minimum() == 75
+        # 25% difference is the gate's top, at 75% duration
+        assert win.duration_slider.maximum() == 100
 
     def test_a_tolerance_over_the_new_maximum_loads_at_the_maximum(self, make_window, tmp_path):
         config = _config(tmp_path)
@@ -153,7 +156,7 @@ class TestMatchingControls:
             matching=replace(config.matching, min_duration_ratio=0.5),
         )
         win = make_window(config)
-        assert win.duration_slider.value() == 50
+        assert win.duration_slider.value() == 75
         assert win.duration_value.text() == "Up to 25%"
         # The gate the scan reads follows the label, not the old value
         assert win.config.matching.min_duration_ratio == pytest.approx(0.75)
@@ -167,15 +170,14 @@ class TestMatchingControls:
         assert "Max duration difference" not in texts
 
     def test_the_length_block_aligns_with_the_strictness_rows(self, make_window, tmp_path):
-        # The value and the track sit on the Custom hint's edge, under the
-        # section heading that names them.
+        # The value and the track's left end share the Custom hint's edge.
         win = make_window(_config(tmp_path))
         win.resize(1500, 900)
         win.show()
         QApplication.processEvents()
         labels = {label.text(): label for label in win.findChildren(QLabel)}
         edge = labels["Strictness"].mapTo(win, labels["Strictness"].rect().topLeft()).x()
-        for widget in (win.duration_value, labels["Loose"]):
+        for widget in (win.duration_value, labels["25%"]):
             assert widget.mapTo(win, widget.rect().topLeft()).x() == edge
 
     def test_moving_the_duration_slider_leaves_the_preset_alone(self, make_window, tmp_path):
@@ -197,13 +199,13 @@ class TestMatchingControls:
         # if they owned the length tolerance because the whole custom block
         # dimmed — including its slider — while the value still applied.
         win = make_window(_config(tmp_path))
-        win.duration_slider.setValue(20)
+        win.duration_slider.setValue(80)
         tolerance = win.config.matching.min_duration_ratio
         win._profile_radios[75].setChecked(True)
-        assert win.duration_slider.value() == 20
+        assert win.duration_slider.value() == 80
         assert win.config.matching.min_duration_ratio == tolerance
 
-    def test_the_duration_ends_match_the_inverted_slider(self, make_window, tmp_path):
+    def test_the_duration_ends_match_the_slider_track(self, make_window, tmp_path):
         # Both matching sliders put the loose end on the left: "Loose" for
         # strictness and for the duration gate, where it allows the biggest
         # difference. Inverting the track makes the thumb move right as the
@@ -213,8 +215,10 @@ class TestMatchingControls:
         win.show()
         QApplication.processEvents()
         labels = {label.text(): label for label in win.findChildren(QLabel)}
-        assert labels["Loose"].x() < labels["Equal"].x()
-        assert win.duration_slider.invertedAppearance() is True
+        assert labels["25%"].x() < max(
+            label.x() for label in win.findChildren(QLabel) if label.text() == "Equal"
+        )
+        assert win.duration_slider.invertedAppearance() is False
 
     def test_moving_strictness_selects_custom_even_on_a_preset_value(self, make_window, tmp_path):
         # Dragging through 50 (a preset's value) used to check that preset's
@@ -276,7 +280,7 @@ class TestDurationSliderIsAScanSetting:
     def test_moving_it_saves_the_gate_into_matching(self, make_window, tmp_path):
         win = make_window(_config(tmp_path))
 
-        win.duration_slider.setValue(20)
+        win.duration_slider.setValue(90)
 
         assert win.config.matching.min_duration_ratio == pytest.approx(0.9)
         text = (tmp_path / "config.toml").read_text(encoding="utf-8")
@@ -287,7 +291,7 @@ class TestDurationSliderIsAScanSetting:
     def test_zero_saves_a_gate_that_accepts_only_equal_durations(self, make_window, tmp_path):
         win = make_window(_config(tmp_path))
 
-        win.duration_slider.setValue(0)
+        win.duration_slider.setValue(100)
 
         assert win.config.matching.min_duration_ratio == pytest.approx(1.0)
         text = (tmp_path / "config.toml").read_text(encoding="utf-8")
@@ -448,6 +452,80 @@ class TestToolsCards:
                 assert label.height() >= label.heightForWidth(label.width())
 
 
+class TestNarrowScanLayout:
+    """The Scan page stacks its two cards when the row cannot fit.
+
+    At 1536 logical pixels and below the side-by-side row was wider than the
+    window: the right card ran past the edge and the Scan now button sat off
+    screen. Stacking keeps the primary action on screen.
+    """
+
+    def test_the_cards_stack_at_1536(self, make_window, qapp, tmp_path):
+        win = make_window(_config(tmp_path, roots=[]))
+        win.resize(1536, 800)
+        win.show()
+        qapp.processEvents()
+        win._update_scan_layout()
+        assert win._scan_compact is True
+        button = win.scan_now_button
+        origin = button.mapTo(win, QPoint(0, 0))
+        assert origin.x() + button.width() <= win.width()
+
+    def test_the_cards_sit_side_by_side_at_1920(self, make_window, qapp, tmp_path):
+        win = make_window(_config(tmp_path, roots=[]))
+        win.resize(1920, 1000)
+        win.show()
+        qapp.processEvents()
+        win._update_scan_layout()
+        assert win._scan_compact is False
+        button = win.scan_now_button
+        origin = button.mapTo(win, QPoint(0, 0))
+        assert origin.x() + button.width() <= win.width()
+
+
+class TestPairHeaderTotal:
+    def test_the_header_uses_the_total_not_the_page(self, make_window, tmp_path):
+        win = make_window(_config(tmp_path), with_pair=True)
+        win._result_total_shown = 52
+        win._renumber_pair_headers()
+        assert win._pair_headers[0].text() == "Pair 1 of 52"
+
+
+class TestNarrowReviewLayout:
+    def test_the_review_bars_stack_at_786(self, make_window, qapp, tmp_path):
+        win = make_window(_config(tmp_path), with_pair=True)
+        win.tabs.setCurrentWidget(win._result_container)
+        win.resize(786, 700)
+        win.show()
+        qapp.processEvents()
+        win._update_review_layout()
+        assert win._review_compact is True
+        assert win._review_toolbar_bar is not None
+        assert win._review_toolbar_bar.compact is True
+        assert win._pair_header_bars
+        assert all(bar.compact for bar in win._pair_header_bars)
+        grid = win._pair_boxes[0].findChild(gui_app.CardGrid)
+        assert grid is not None
+        assert grid._cols == 1
+        assert win.minimumSizeHint().width() <= 786
+
+    def test_the_review_bars_sit_on_one_row_at_1536(self, make_window, qapp, tmp_path):
+        win = make_window(_config(tmp_path), with_pair=True)
+        win.tabs.setCurrentWidget(win._result_container)
+        win.resize(1536, 800)
+        win.show()
+        qapp.processEvents()
+        win._update_review_layout()
+        assert win._review_compact is False
+        assert win._review_toolbar_bar is not None
+        assert win._review_toolbar_bar.compact is False
+        assert win._pair_header_bars
+        assert not win._pair_header_bars[0].compact
+        grid = win._pair_boxes[0].findChild(gui_app.CardGrid)
+        assert grid is not None
+        assert grid._cols == 2
+
+
 class TestEmptyStates:
     def test_folders_hint_visible_without_rows(self, make_window, tmp_path):
         win = make_window(_config(tmp_path))
@@ -519,13 +597,36 @@ class TestEmptyStates:
         assert win._review_progress_label.text() == "0 of 1 reviewed"
         assert win._review_progress.value() == 0
 
-    def test_all_pairs_ignored_offers_the_ignored_list(self, make_window, tmp_path):
+    def test_all_pairs_hidden_offers_the_hidden_list(self, make_window, tmp_path):
         win = make_window(_config(tmp_path), with_pair=True, dismiss_pair=True)
         texts = _result_texts(win)
-        assert "1 pair is ignored" in texts
-        assert "Review ignored pairs" in [
+        assert "1 match is hidden" in texts
+        assert "Review hidden matches" in [
             b.text() for b in win._result_container.findChildren(QPushButton)
         ]
+        state = win._result_container.findChild(gui_app.EmptyState)
+        first = state.actions_layout.itemAt(0).widget()
+        second = state.actions_layout.itemAt(1).widget()
+        assert first.text() == "Go to Scan"
+        assert first.property("role") == "primary"
+        assert second.text() == "Review hidden matches"
+
+    def test_a_hidden_false_positive_is_named_a_false_positive(self, make_window, tmp_path):
+        """A pair marked a false positive is not a pair any more."""
+        win = make_window(_config(tmp_path), with_pair=True)
+        pair = win.all_pairs[0]
+        key_a = win.files[pair["file_a_id"]]["normalized_path_key"]
+        key_b = win.files[pair["file_b_id"]]["normalized_path_key"]
+        win.repository.dismiss_pair(
+            key_a, key_b, reason=DISMISS_REASON_FALSE_POSITIVE
+        )
+        win.repository.commit()
+
+        win.reload_data()
+
+        texts = _result_texts(win)
+        assert "1 false positive is hidden" in texts
+        assert "1 pair is hidden" not in texts
 
     def test_moving_the_duration_slider_keeps_existing_pairs(self, make_window, tmp_path):
         # The slider is a setting for the next scan, not a filter over rows a
@@ -536,7 +637,7 @@ class TestEmptyStates:
         win.probes[pair["file_a_id"]] = {"container_duration": 100.0}
         win.probes[pair["file_b_id"]] = {"container_duration": 10.0}
 
-        win.duration_slider.setValue(50)
+        win.duration_slider.setValue(80)
 
         assert win._visible_pairs() == win.all_pairs
         assert win._pair_boxes

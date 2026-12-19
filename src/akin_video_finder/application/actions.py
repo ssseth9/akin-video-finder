@@ -212,6 +212,7 @@ class ActionService:
             # No longer at the scanned path — drop it from review;
             # the action consumed its 'remove' mark
             self.repository.mark_file_missing(entry.file_id, scan_id)
+            self.repository.remember_deleted_content(entry.file_id)
             self.repository.clear_decision(scan_id, entry.file_id)
             moved += 1
         self.repository.commit()
@@ -311,6 +312,7 @@ class ActionService:
                 failed += 1
                 continue
             self.repository.mark_file_missing(entry.file_id, scan_id)
+            self.repository.remember_deleted_content(entry.file_id)
             self.repository.clear_decision(scan_id, entry.file_id)
         self.repository.commit()
         return {

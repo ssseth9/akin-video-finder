@@ -40,6 +40,16 @@ video_extensions = [
 #     "_AI",
 # ]
 
+# Skip files outside this size range before they are probed. Zero means "no
+# bound": min_size_bytes = 0 keeps every size, max_size_bytes = 0 keeps the
+# largest files. Sizes are in bytes.
+# min_size_bytes = 0
+# max_size_bytes = 0
+
+# Only scan paths containing this text (case-insensitive). Empty scans every
+# path that passes the other filters.
+# include_path_contains = ""
+
 # Whether to follow symbolic links and junctions. Default is false for safety.
 follow_symlinks = false
 
@@ -104,7 +114,7 @@ head_bag_seconds = 90.0           # Seconds decoded from each file's start
 head_bag_fps = 1.0                # Samples per second over that window
 head_bag_min_shared = 24          # Shared 16-bit hash bands (4 per frame) before a shift is probed
 signature_max_hamming = 10        # Max bit distance for shared signature frames
-signature_workers = 4             # Concurrent ffmpeg processes for signatures
+signature_workers = 2             # Upper bound; scans also cap by idle CPU
 crop_detect = true                # Remove letterbox/pillarbox bars before hashing frames
 trim_short_coverage_min = 0.8 # >=80% of the shorter video must match
 trim_long_coverage_min = 0.7  # Shared span must cover >=70% of the longer video
@@ -126,6 +136,13 @@ length_penalty_per_percent = 0.5
 [actions]
 # Absolute paths. A whole drive is protected by listing its root.
 protected_paths = []
+
+# Theme, scale, and accessibility. Restart Akin after changing these.
+[appearance]
+theme = "system"     # system, light, or dark
+scale = 1.0          # 0.75 to 2.0
+reduce_motion = false
+high_contrast = false
 
 # Source folders to scan. Each root can be on a different drive letter.
 # recursive: true to scan subdirectories, false to scan only the root directory.

@@ -89,6 +89,40 @@ TOKENS: dict[str, tuple[str, str]] = {
     "tab_text": ("#4a525b", "#aab2bc"),
 }
 
+# The high-contrast switch only replaces the roles that decide large readable
+# surfaces and body text. Accent and status hues keep their meaning; forcing
+# every tint to black or white would make kept/remove/error indistinguishable.
+_DEFAULT_TOKENS = dict(TOKENS)
+_HIGH_CONTRAST_TOKENS = {
+    "page": ("#ffffff", "#000000"),
+    "surface": ("#ffffff", "#0a0a0a"),
+    "surface_raised": ("#ffffff", "#141414"),
+    "surface_sunken": ("#f2f2f2", "#1c1c1c"),
+    "border": ("#000000", "#ffffff"),
+    "divider": ("#000000", "#ffffff"),
+    "text": ("#000000", "#ffffff"),
+    "text_secondary": ("#000000", "#ffffff"),
+    "text_muted": ("#1a1a1a", "#f2f2f2"),
+    "text_faint": ("#1a1a1a", "#e6e6e6"),
+    "tab_strip": ("#ffffff", "#000000"),
+    "tab_selected": ("#ffffff", "#1a1a1a"),
+    "tab_text": ("#000000", "#ffffff"),
+}
+
+
+def set_high_contrast(enabled: bool) -> None:
+    """Swap the readable surfaces to pure-contrast variants.
+
+    Call before the main window is built: existing widgets hold QSS strings
+    that already resolved their token, so a later switch would only affect
+    newly created controls. The settings dialog says a restart is required.
+    """
+    if enabled:
+        TOKENS.update(_HIGH_CONTRAST_TOKENS)
+    else:
+        TOKENS.clear()
+        TOKENS.update(_DEFAULT_TOKENS)
+
 # Point sizes are not used: the review's scale is in pixels.  Qt's QSS accepts
 # integer px sizes only, so the 11.5px hint row from the mockup rounds to 11.
 TYPE = {

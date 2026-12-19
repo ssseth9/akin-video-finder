@@ -30,7 +30,9 @@ def captured() -> _Captured:
 
 
 def _install(monkeypatch: pytest.MonkeyPatch, captured: _Captured, returncode: int = 0) -> None:
-    def fake_run(args: list[str], timeout: int) -> subprocess.CompletedProcess[bytes]:
+    def fake_run(
+        args: list[str], timeout: int, cancellation_token: object = None
+    ) -> subprocess.CompletedProcess[bytes]:
         captured.calls += 1
         captured.args = args
         captured.timeout = timeout

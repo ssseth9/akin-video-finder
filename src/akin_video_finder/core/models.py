@@ -1,5 +1,8 @@
 """Core domain models for Akin Video Finder."""
 
+import contextlib
+import threading
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -161,20 +164,105 @@ class ProgressEvent:
     message: str = ""
 
 
+class ScanInterruptedError(Exception):
+    """Raised when a pause or stop aborts work that was in flight."""
+
+
+class _InterruptionWatch:
+    """Handle for one in-flight operation that a pause or stop can abort."""
+
+    __slots__ = ("_interrupt", "interrupted")
+
+    def __init__(self, interrupt: Callable[[], None]) -> None:
+        self._interrupt = interrupt
+        self.interrupted = False
+
+    def fire(self) -> None:
+        self.interrupted = True
+        self._interrupt()
+
+
 class CancellationToken:
-    """Token for signalling cancellation of long-running operations."""
+    """Token for signalling cancellation and pause of long-running work.
+
+    Work that owns a child process registers an interrupt callback with
+    :meth:`watch_interrupt`. Pause and cancel fire those callbacks at once,
+    so a unit in flight dies where it stands instead of finishing; the
+    interrupted unit is retried after a resume and abandoned on a cancel.
+    Work without a child process still checks in at file and pair
+    boundaries with :meth:`wait_if_paused`. A unit that is killed never
+    writes a row, so nothing half-finished survives.
+    """
 
     def __init__(self) -> None:
         self._cancelled = False
+        self._paused = False
+        self._condition = threading.Condition()
+        self._watches: set[_InterruptionWatch] = set()
 
     def cancel(self) -> None:
-        """Signal cancellation."""
-        self._cancelled = True
+        """Signal cancellation, wake a paused worker, abort the unit at once."""
+        with self._condition:
+            self._cancelled = True
+            self._condition.notify_all()
+        self._fire_watches()
 
     def is_cancelled(self) -> bool:
         """Check if cancellation has been requested."""
         return self._cancelled
 
+    def pause(self) -> None:
+        """Pause now: abort the unit in flight and hold new work."""
+        with self._condition:
+            self._paused = True
+        self._fire_watches()
+
+    def resume(self) -> None:
+        """Resume a paused scan."""
+        with self._condition:
+            self._paused = False
+            self._condition.notify_all()
+
+    def is_paused(self) -> bool:
+        """Whether a pause has been requested and not resumed."""
+        with self._condition:
+            return self._paused and not self._cancelled
+
+    def is_interrupted(self) -> bool:
+        """Whether in-flight work should be abandoned."""
+        with self._condition:
+            return self._paused or self._cancelled
+
+    def wait_if_paused(self) -> None:
+        """Block while paused, returning immediately when cancelled."""
+        with self._condition:
+            while self._paused and not self._cancelled:
+                self._condition.wait()
+
+    @contextlib.contextmanager
+    def watch_interrupt(self, interrupt: Callable[[], None]) -> Iterator[_InterruptionWatch]:
+        """Fire *interrupt* if a pause or cancel lands while the watch lives."""
+        watch = _InterruptionWatch(interrupt)
+        with self._condition:
+            self._watches.add(watch)
+            interrupted = self._paused or self._cancelled
+        try:
+            if interrupted:
+                watch.fire()
+            yield watch
+        finally:
+            with self._condition:
+                self._watches.discard(watch)
+
+    def _fire_watches(self) -> None:
+        with self._condition:
+            watches = list(self._watches)
+        for watch in watches:
+            watch.fire()
+
     def reset(self) -> None:
-        """Reset the cancellation state."""
-        self._cancelled = False
+        """Reset the cancellation and pause state."""
+        with self._condition:
+            self._cancelled = False
+            self._paused = False
+            self._condition.notify_all()

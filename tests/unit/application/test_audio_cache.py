@@ -77,7 +77,11 @@ def _row(file_id: int, **extra: Any) -> dict[str, Any]:
 def decoded(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Replace the ffmpeg-backed per-file extractor with a counting stub."""
 
-    def fake_extract(self: Any, file_row: dict[str, Any]) -> tuple[bytes | None, int, str | None]:
+    def fake_extract(
+        self: Any,
+        file_row: dict[str, Any],
+        cancellation_token: Any = None,
+    ) -> tuple[bytes | None, int, str | None]:
         decoded.append(file_row["id"])
         return SIGNATURE, WINDOWS, None
 
@@ -157,7 +161,11 @@ class TestFailedExtractionIsNotCached:
         service = PerceptualMatchService(repo, MatchingConfig())
         a, b = file_ids
 
-        def failing(self: Any, file_row: dict[str, Any]) -> tuple[bytes | None, int, str | None]:
+        def failing(
+            self: Any,
+            file_row: dict[str, Any],
+            cancellation_token: Any = None,
+        ) -> tuple[bytes | None, int, str | None]:
             return None, 0, f"Audio signature failed for {file_row['original_path']}"
 
         monkeypatch.setattr(PerceptualMatchService, "_extract_audio", failing)

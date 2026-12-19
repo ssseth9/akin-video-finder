@@ -158,7 +158,7 @@ def test_warm_cache_reproduces_the_same_pairs(tmp_path: Path) -> None:
 
     assert second["status"] == "completed"
     assert second["signature_cache_hits"] > 0
-    assert second["fingerprint_cache_hits"] > 0
+    assert second["comparison_cache_hits"] > 0
     assert second_pairs == first_pairs
     failures = _failures(manifest, second_pairs)
     assert not failures, "\n".join(failures)

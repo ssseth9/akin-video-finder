@@ -1,18 +1,19 @@
-"""Previews are produced by the scan, never by the review screen.
+"""The scan renders the whole first Results page before it is opened.
 
-Regression: ``_on_scan_finished`` read ``len(sheet_loader.pending)``
-immediately after ``reload_data()``, but that only scheduled a deferred
-warm-up — so the count was always 0, the gate never engaged, and the UI
-jumped to Result with every preview still unrendered. That deferred
-warm-up also ran on every startup and reload, re-rendering the sheets of
-the previous scan before the user had asked for anything. These tests pin
-the sequencing: request synchronously on a completed scan, hold the scan
-tab until the queue drains, and do no preview work on a plain load.
+Regression: the paged review left ``_prefetch_result_sheets`` reading
+``self.cards`` after the deferred reload had cleared it, so scan completion
+queued nothing and every first view showed "rendering…". A second regression
+gated only the opening pair and warmed the rest in the background: opening
+Results still showed unrendered cards inside the first fifty. These tests pin
+the current sequencing: every sheet the first page will show is rendered
+while the scan tab holds the progress bar and Results is disabled; a plain
+startup load renders nothing.
 """
 
 import os
 import time
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -30,9 +31,7 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
-@pytest.fixture()
-def window(tmp_path, qapp, monkeypatch):
-    """A MainWindow over one VERY_LIKELY pair, with FFmpeg stubbed out."""
+def _make_window(tmp_path, monkeypatch, pair_count: int):
     calls: list[str] = []
 
     def fake_sheet(*args, **kwargs):
@@ -51,7 +50,7 @@ def window(tmp_path, qapp, monkeypatch):
     scan_id = repo.create_scan("test")
     root_id = repo.get_or_create_root(str(tmp_path), str(tmp_path).lower())
     ids = []
-    for i in range(2):
+    for i in range(pair_count * 2):
         video = tmp_path / f"v{i}.mp4"
         video.write_bytes(b"x")
         ids.append(
@@ -59,13 +58,18 @@ def window(tmp_path, qapp, monkeypatch):
                 root_id, str(video), str(video).lower(), video.name, ".mp4", 1, 1000 + i, scan_id
             )
         )
-    repo.create_pair_comparison(scan_id, ids[0], ids[1], "v1", "VERY_LIKELY", 1.0, 0.01, 12)
+    for pair in range(pair_count):
+        repo.create_pair_comparison(
+            scan_id, ids[pair * 2], ids[pair * 2 + 1], f"v{pair}", "VERY_LIKELY", 1.0, 0.01, 12
+        )
     repo.commit()
 
     win = gui_app.MainWindow(cfg, repo, tmp_path / "config.toml")
     win.reload_data()
-    yield win, repo, calls
+    return win, repo, calls
 
+
+def _close_window(win, repo) -> None:
     # Timers outlive the widget unless stopped explicitly — a 15 s watchdog
     # firing after teardown would signal into a deleted window
     win._sheet_sweep.stop()
@@ -74,6 +78,22 @@ def window(tmp_path, qapp, monkeypatch):
     win.close()
     win.deleteLater()
     repo.close()
+
+
+@pytest.fixture()
+def window(tmp_path, qapp, monkeypatch):
+    """One VERY_LIKELY pair, with FFmpeg stubbed out."""
+    win, repo, calls = _make_window(tmp_path, monkeypatch, 1)
+    yield win, repo, calls
+    _close_window(win, repo)
+
+
+@pytest.fixture()
+def window_many(tmp_path, qapp, monkeypatch):
+    """Three pairs; a whole first page that must be complete before opening."""
+    win, repo, calls = _make_window(tmp_path, monkeypatch, 3)
+    yield win, repo, calls
+    _close_window(win, repo)
 
 
 def _drain(win, timeout: float = 20.0) -> None:
@@ -85,13 +105,74 @@ def _drain(win, timeout: float = 20.0) -> None:
         time.sleep(0.02)
 
 
+def _wait_idle(win, timeout: float = 20.0) -> None:
+    app = QApplication.instance()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and win.sheet_loader.pending:
+        app.processEvents()
+        time.sleep(0.02)
+
+
 class TestPreviewPhase:
-    def test_scan_finished_requests_previews_synchronously(self, window):
-        win, _repo, _calls = window
+    def test_scan_finished_renders_the_whole_first_page_before_results(
+        self, window_many
+    ):
+        win, _repo, _calls = window_many
+        result_index = win.tabs.indexOf(win._result_container)
         win._on_scan_finished({"status": "completed"})
-        # Both files of the pair are queued before the gate is measured
-        assert win._preview_total == 2
+
+        # Every sheet the page will show is queued; Results cannot be opened
+        # while a card would still say "rendering…".
+        assert win._preview_total == 6
         assert win._rendering_previews is True
+        assert win.tabs.isTabEnabled(result_index) is False
+        assert win.tabs.currentWidget() is not win._result_container
+
+        _drain(win)
+
+        assert win._preview_total == 0
+        assert win.tabs.isTabEnabled(result_index) is True
+        assert win.tabs.currentWidget() is win._result_container
+
+    def test_every_first_page_file_renders_before_the_page_opens(self, window_many):
+        win, _repo, calls = window_many
+        win._on_scan_finished({"status": "completed"})
+        _drain(win)
+
+        # All six files are resolved by the gate, not one opening pair; the
+        # stubbed renderer writes no cache file, so a card may ask again
+        assert {Path(path).name for path in calls} == {
+            f"v{i}.mp4" for i in range(6)
+        }
+
+    def test_the_gate_is_one_page_not_the_library(self, window_many, monkeypatch):
+        win, _repo, _calls = window_many
+        monkeypatch.setattr(gui_app, "RESULT_PAGE_SIZE", 2)
+        win._prefetch_result_sheets()
+
+        # Two pairs fit the page; all four files are queued for the gate
+        assert len(win.sheet_loader.pending) == 4
+
+    def test_the_gate_loads_probes_for_durations(self, window_many):
+        win, _repo, _calls = window_many
+        win.probes = {}
+        win._prefetch_result_sheets()
+
+        for comparison in win.all_pairs:
+            assert comparison["file_a_id"] in win.probes
+            assert comparison["file_b_id"] in win.probes
+
+    def test_stopping_the_gate_opens_results(self, window_many):
+        win, _repo, _calls = window_many
+        win._on_scan_finished({"status": "completed"})
+        assert win._rendering_previews is True
+
+        win._on_scan_toggle()
+        assert win._preview_total == 0
+        assert win.tabs.currentWidget() is win._result_container
+
+        _wait_idle(win)
+        assert win.sheet_loader.pending == {}
 
     def test_startup_reload_queues_no_previews(self, window):
         """A fresh window over an old scan must not start rendering."""
@@ -100,23 +181,6 @@ class TestPreviewPhase:
         assert getattr(win, "_preview_total", 0) == 0
         _drain(win, timeout=1.0)
         assert calls == []
-
-    def test_holds_scan_tab_until_previews_drain(self, window):
-        win, _repo, calls = window
-        win._on_scan_finished({"status": "completed"})
-        assert win.progress_bar.format() == "rendering previews %v/%m"
-        assert win.progress_phase_label.text() == "Rendering previews"
-        assert "2 contact sheets" in win.progress_meta_label.text()
-        assert win.progress_percent_label.text() == "0%"
-        assert win.tabs.currentWidget() is not win._result_container
-
-        _drain(win)
-
-        assert win._preview_total == 0
-        assert win._rendering_previews is False
-        assert win.tabs.currentWidget() is win._result_container
-        assert win.progress_bar.format() == "%p%"
-        assert len(calls) == 2
 
     def test_cancelled_scan_skips_previews(self, window):
         win, _repo, calls = window

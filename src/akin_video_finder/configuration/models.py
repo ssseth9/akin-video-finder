@@ -128,8 +128,9 @@ class MatchingConfig:
     # a timeline shift. Measured: the real 20s-shifted pair shares 101,
     # unrelated files share 0 to 3.
     head_bag_min_shared: int = 24
-    # Concurrent ffmpeg processes for sparse signature extraction
-    signature_workers: int = 4
+    # Concurrent ffmpeg processes for sparse signature extraction. This is
+    # an upper bound: a scan also caps it by the CPU that is actually idle.
+    signature_workers: int = 2
     # Detect and remove letterbox/pillarbox bars before hashing frames
     crop_detect: bool = True
     # UI-only knob (0-100): the GUI slider's last position. The engine
@@ -144,7 +145,11 @@ class MatchingConfig:
     # blocks exceed vl_local_divergence_distance, VERY_LIKELY downgrades
     # to POSSIBLE instead of a confident match
     vl_local_divergence_distance: float = 0.15
-    vl_local_divergence_max: float = 0.20
+    # The cap was 0.20 and let 16x16 same-composition generated clips pass
+    # as VERY_LIKELY at 0.15-0.18 divergence. The fixture corpus tops out at
+    # 0.086 for positive transforms; 0.12 demotes the near-cap false pairs
+    # without losing a known duplicate.
+    vl_local_divergence_max: float = 0.12
     # Audio divergence gate for VERY_LIKELY: same-scene-different-content
     # almost never shares an audio track. Sampled spectral windows are
     # compared per normalized position; above audio_divergence_threshold
@@ -189,6 +194,22 @@ class ReportingConfig:
     review_min_duration_ratio: float = 0.88
 
 
+@dataclass(frozen=True)
+class AppearanceConfig:
+    """Comfort and accessibility choices that apply to the review window."""
+
+    theme: str = "system"
+    scale: float = 1.0
+    reduce_motion: bool = False
+    high_contrast: bool = False
+
+    def __post_init__(self) -> None:
+        if self.theme not in {"system", "light", "dark"}:
+            raise ValueError("appearance.theme must be system, light, or dark")
+        if not 0.75 <= self.scale <= 2.0:
+            raise ValueError("appearance.scale must be between 0.75 and 2.0")
+
+
 @dataclass
 class Config:
     """Main application configuration."""
@@ -218,6 +239,16 @@ class Config:
     )
     include_patterns: list[str] = field(default_factory=list)
     exclude_patterns: list[str] = field(default_factory=list)
+    # Scan-level filters. A zero minimum means "no lower bound"; a zero
+    # maximum means "no upper bound". Kept on Config rather than the GUI so
+    # the CLI and the packaged app apply exactly the same rules.
+    min_size_bytes: int = 0
+    max_size_bytes: int = 0
+    # Only paths containing this text are scanned. Empty means every path
+    # that passes the other filters. This is deliberately a plain substring,
+    # not a glob: it matches Video Duplicate Finder's "file path contains"
+    # filter and is easier to explain than another pattern dialect.
+    include_path_contains: str = ""
     follow_symlinks: bool = False
     include_hidden: bool = False
     logging: LoggingConfig = field(default_factory=LoggingConfig)
@@ -227,6 +258,7 @@ class Config:
     matching: MatchingConfig = field(default_factory=MatchingConfig)
     keeper: KeeperConfig = field(default_factory=KeeperConfig)
     actions: ActionsConfig = field(default_factory=ActionsConfig)
+    appearance: AppearanceConfig = field(default_factory=AppearanceConfig)
 
     def __post_init__(self) -> None:
         """Validate configuration after initialization."""
@@ -260,6 +292,15 @@ class Config:
 
         if self.ffprobe.max_stderr_bytes < 0:
             raise ValueError("FFprobe max_stderr_bytes cannot be negative")
+
+        if self.min_size_bytes < 0:
+            raise ValueError("Minimum file size cannot be negative")
+
+        if self.max_size_bytes < 0:
+            raise ValueError("Maximum file size cannot be negative")
+
+        if self.max_size_bytes and self.max_size_bytes < self.min_size_bytes:
+            raise ValueError("Maximum file size must be zero or at least the minimum")
 
         if self.matching.frame_width < 4 or self.matching.frame_height < 4:
             raise ValueError("Matching frame size must be at least 4x4")

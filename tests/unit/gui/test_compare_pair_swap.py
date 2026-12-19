@@ -29,7 +29,10 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
-from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
+from akin_video_finder.persistence.repository import (  # noqa: E402
+    DISMISS_REASON_KEEP_DUPLICATES,
+    DatabaseRepository,
+)
 from akin_video_finder.reporting.sheets import sheet_name  # noqa: E402
 
 # Enough pairs that a swap's prefetch window is full (6 pairs = 12 files)
@@ -124,7 +127,7 @@ def test_pair_swap_paints_the_cached_sheet_immediately(window, qapp, monkeypatch
     try:
         dialog.show()
         _pump(qapp, 0.6)  # the first pair settles
-        dialog._ignore()
+        dialog._hide("keep_duplicates")
         _pump(qapp, 0.4)
 
         cards = dialog._dialog_cards
@@ -143,8 +146,62 @@ def test_pair_swap_paints_the_cached_sheet_immediately(window, qapp, monkeypatch
         dialog.deleteLater()
 
 
+def test_undo_restores_the_mark_and_returns_to_its_pair(window, qapp):
+    """C must undo the action, not clear the pair the reviewer moved to."""
+    dialog = gui_app.CompareDialog(window)
+    try:
+        dialog.show()
+        _pump(qapp, 0.6)
+        first_pair = dialog.pairs[dialog.index]
+        fid = dialog._file_ids[0]
+
+        dialog._remove_side(0)
+
+        assert window.decisions.get(fid) == "remove"
+        assert dialog.index == 0
+        assert "Marked left copy" in dialog.status_label.text()
+
+        dialog._move(1)
+        assert dialog.index == 1
+
+        dialog._undo_last()
+
+        assert not window.decisions.get(fid)
+        assert dialog.index == 0
+        assert dialog.pairs[dialog.index] is first_pair
+        assert dialog.status_label.text().startswith("Undid mark")
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_undo_restores_a_hidden_pair(window, qapp):
+    """A hide made from Compare is one C away, like the Results toast."""
+    dialog = gui_app.CompareDialog(window)
+    try:
+        dialog.show()
+        _pump(qapp, 0.6)
+        first_pair = dialog.pairs[0]
+
+        dialog._hide(DISMISS_REASON_KEEP_DUPLICATES)
+
+        assert len(dialog.pairs) == PAIR_COUNT - 1
+        assert window.repository.get_dismissed_pairs()
+        assert "Hidden · Kept duplicates" in dialog.status_label.text()
+
+        dialog._undo_last()
+
+        assert len(dialog.pairs) == PAIR_COUNT
+        assert dialog.pairs[dialog.index] is first_pair
+        assert window.repository.get_dismissed_pairs() == set()
+        assert dialog.status_label.text().startswith("Undid hide")
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
 def test_pair_swap_does_no_sheet_work_for_cached_pairs(window, qapp, monkeypatch):
-    """Ignoring a pair must not re-request or re-decode rendered sheets."""
+    """Hiding a pair must not re-request or re-decode rendered sheets."""
     requests: list[tuple[int, int]] = []
     decodes: list[bool] = []  # True when the card already showed that path
     original_request = gui_app.SheetLoader.request
@@ -168,7 +225,7 @@ def test_pair_swap_does_no_sheet_work_for_cached_pairs(window, qapp, monkeypatch
         requests.clear()
         decodes.clear()
 
-        dialog._ignore()
+        dialog._hide("false_positive")
         _pump(qapp, 0.4)
 
         # Prefetching pairs whose sheets are on disk is pure overhead

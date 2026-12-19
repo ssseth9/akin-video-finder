@@ -149,23 +149,23 @@ class TestRangeUntilCertain:
         assert win._savings_label.text() == "~1.0 GB recoverable"
 
 
-class TestIgnoringOnePairUpdatesTheTotal:
-    def test_total_follows_a_single_ignore_without_a_rebuild(self, make_window):
+class TestHidingOnePairUpdatesTheTotal:
+    def test_total_follows_a_single_hide_without_a_rebuild(self, make_window):
         win, _ids = make_window([GB] * 4, [(0, 1), (2, 3)])
         label = win._savings_label
         assert label.text() == "~2.0 GB recoverable"
 
-        win._dismiss_pair(win.all_pairs[0], win._pair_boxes[0])
+        win._dismiss_pair(win.all_pairs[0], win._pair_boxes[0], reason="keep_duplicates")
 
         # Same label instance: the figure was recomputed in place, not by
         # rebuilding the page
         assert win._savings_label is label
         assert label.text() == "~1.0 GB recoverable"
 
-    def test_the_tab_progress_and_headers_follow_the_same_ignore(self, make_window):
-        """One ignored pair leaves the page, and the rest renumber.
+    def test_the_tab_progress_and_headers_follow_the_same_hide(self, make_window):
+        """One hidden pair leaves the page, and the rest renumber.
 
-        The ignored pair used to count as filter-hidden — "1 hidden" on a
+        The hidden pair used to count as filter-hidden — "1 hidden" on a
         page nobody filtered — while the tab kept the old total, the removed
         section heading kept the old count, and the remaining headers still
         said "of 4".
@@ -177,7 +177,7 @@ class TestIgnoringOnePairUpdatesTheTotal:
 
         comparison = win.all_pairs[2]
         box = next(b for b in win._pair_boxes if b.comparison is comparison)
-        win._dismiss_pair(comparison, box)
+        win._dismiss_pair(comparison, box, reason="false_positive")
 
         assert win.tabs.tabText(result_idx) == "Results (3)"
         assert win._review_progress_label.text() == "0 of 3 reviewed"

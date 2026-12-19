@@ -47,6 +47,9 @@ class FileScanner:
         exclude_patterns: list[str] | None = None,
         follow_symlinks: bool = False,
         include_hidden: bool = False,
+        min_size_bytes: int = 0,
+        max_size_bytes: int = 0,
+        include_path_contains: str = "",
     ) -> None:
         """Initialize the file scanner.
 
@@ -56,12 +59,18 @@ class FileScanner:
             exclude_patterns: Optional glob patterns to exclude.
             follow_symlinks: Whether to follow symbolic links and junctions.
             include_hidden: Whether to scan hidden, system, and dot entries.
+            min_size_bytes: Skip files smaller than this; zero means no bound.
+            max_size_bytes: Skip files larger than this; zero means no bound.
+            include_path_contains: Only keep paths containing this text.
         """
         self.video_extensions = [ext.lower() for ext in video_extensions]
         self.include_patterns = include_patterns or []
         self.exclude_patterns = exclude_patterns or []
         self.follow_symlinks = follow_symlinks
         self.include_hidden = include_hidden
+        self.min_size_bytes = max(0, int(min_size_bytes))
+        self.max_size_bytes = max(0, int(max_size_bytes))
+        self.include_path_contains = include_path_contains.casefold()
 
     def _is_hidden_or_system(self, path: Path) -> bool:
         """True when a child entry is hidden, system, dot-prefixed, or a known system folder."""
@@ -141,6 +150,22 @@ class FileScanner:
 
         if not self.matches_include_pattern(path):
             return False
+
+        if self.include_path_contains and self.include_path_contains not in str(path).casefold():
+            return False
+
+        if self.min_size_bytes or self.max_size_bytes:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                # A file that cannot be stat'ed is left to the probe phase,
+                # which records the real error instead of hiding the file.
+                size = None
+            if size is not None:
+                if size < self.min_size_bytes:
+                    return False
+                if self.max_size_bytes and size > self.max_size_bytes:
+                    return False
 
         return not self.matches_exclude_pattern(path)
 
@@ -226,8 +251,10 @@ class FileScanner:
         """
         try:
             for entry in directory.iterdir():
-                if cancellation_token and cancellation_token.is_cancelled():
-                    return
+                if cancellation_token:
+                    cancellation_token.wait_if_paused()
+                    if cancellation_token.is_cancelled():
+                        return
 
                 try:
                     if not self.include_hidden and self._is_hidden_or_system(entry):
@@ -281,8 +308,10 @@ class FileScanner:
         """
         try:
             for entry in directory.iterdir():
-                if cancellation_token and cancellation_token.is_cancelled():
-                    return
+                if cancellation_token:
+                    cancellation_token.wait_if_paused()
+                    if cancellation_token.is_cancelled():
+                        return
 
                 try:
                     if not self.include_hidden and self._is_hidden_or_system(entry):

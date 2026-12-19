@@ -20,6 +20,7 @@ def _probe(duration: float) -> dict:
         "primary_video_width": 1280,
         "primary_video_height": 720,
         "primary_video_codec": "h264",
+        "primary_video_fps": "30000/1001",
     }
 
 
@@ -44,6 +45,7 @@ def test_a_missing_probe_reads_unknown() -> None:
 def test_the_chips_use_human_units_and_codec_names() -> None:
     texts = _metric_text(_file(), _probe(6873.42))
     assert texts["resolution"] == "1,280 × 720"
+    assert texts["fps"] == "29.97 fps"
     assert texts["bitrate"] == "5.00 Mbps"
     assert texts["codec"] == "H.264"
     assert texts["size"] == "1 MB" == "1 MB"
@@ -51,4 +53,8 @@ def test_the_chips_use_human_units_and_codec_names() -> None:
 
 def test_the_reading_order_puts_resolution_first_and_size_last() -> None:
     texts = _metric_text(_file(), _probe(6873.42))
-    assert list(texts) == ["resolution", "bitrate", "codec", "duration", "size"]
+    assert list(texts) == ["resolution", "fps", "bitrate", "codec", "duration", "size"]
+
+
+def test_a_missing_fps_reads_unknown() -> None:
+    assert _metric_text(_file(), None)["fps"] == "?"

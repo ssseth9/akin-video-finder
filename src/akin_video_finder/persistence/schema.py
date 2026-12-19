@@ -7,7 +7,7 @@ from typing import Final
 from akin_video_finder.core.content_identity import content_key
 
 # Current schema version
-SCHEMA_VERSION: Final = 16
+SCHEMA_VERSION: Final = 18
 
 
 class Migration:
@@ -616,6 +616,93 @@ class Migration16(Migration):
         conn.execute("ALTER TABLE offset_probe_verdicts ADD COLUMN evidence TEXT")
 
 
+class Migration17(Migration):
+    """Keep a reusable pair verdict, and memory of removed content.
+
+    A scan used to recompute every pair comparison from fingerprints even when
+    both files and every matching setting were unchanged. The verdict cache
+    stores the measurements behind an ordinary (non-offset) pair verdict so a
+    later scan can report the same evidence without decoding the pair again.
+    It is keyed by both file identities and a fingerprint of the settings that
+    decide the verdict; a replaced or edited file, or a changed threshold,
+    misses the cache instead of silently reusing a stale answer.
+
+    Offset-probe hits are deliberately not cached here: those are re-tested
+    every scan because a file can be replaced in place with the same pair
+    still looking shifted (`context/offset-probe.md`).
+
+    ``deleted_content`` remembers the content key of a file removed through
+    the app, so a re-download or a renamed copy can be recognised later even
+    though its path is new.
+    """
+
+    version = 17
+    description = "Cache reusable pair verdicts and remember removed content"
+
+    def apply(self, conn: sqlite3.Connection) -> None:
+        """Create the verdict and removed-content tables."""
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS pair_verdicts (
+                file_a_id INTEGER NOT NULL,
+                file_b_id INTEGER NOT NULL,
+                algorithm_version TEXT NOT NULL,
+                config_fingerprint TEXT NOT NULL,
+                is_trim INTEGER NOT NULL,
+                classification TEXT NOT NULL,
+                match_fraction REAL NOT NULL,
+                mean_frame_distance REAL NOT NULL,
+                frames_compared INTEGER NOT NULL,
+                duration_difference REAL,
+                evidence TEXT,
+                size_a INTEGER NOT NULL,
+                mtime_a INTEGER NOT NULL,
+                size_b INTEGER NOT NULL,
+                mtime_b INTEGER NOT NULL,
+                computed_at TEXT NOT NULL,
+                PRIMARY KEY (
+                    file_a_id, file_b_id, algorithm_version, config_fingerprint
+                ),
+                FOREIGN KEY (file_a_id) REFERENCES files(id) ON DELETE CASCADE,
+                FOREIGN KEY (file_b_id) REFERENCES files(id) ON DELETE CASCADE
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pair_verdicts_file_a"
+            " ON pair_verdicts(file_a_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pair_verdicts_file_b"
+            " ON pair_verdicts(file_b_id)"
+        )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS deleted_content (
+                content_key TEXT PRIMARY KEY,
+                sha256 TEXT,
+                source_path TEXT,
+                file_size INTEGER,
+                removed_at TEXT NOT NULL
+            )
+        """)
+
+
+class Migration18(Migration):
+    """Name why a pair was hidden.
+
+    A dismissal recorded only that a pair was not a duplicate, while the one
+    UI action hid both false positives and pairs whose duplicates the reviewer
+    wanted to keep. The reason is nullable on purpose: rows written before the
+    split keep hiding exactly as they did, and read as "not recorded" rather
+    than being guessed into either reason retroactively.
+    """
+
+    version = 18
+    description = "Record why a pair was hidden"
+
+    def apply(self, conn: sqlite3.Connection) -> None:
+        """Add the nullable reason column to dismissed pairs."""
+        conn.execute("ALTER TABLE dismissed_pairs ADD COLUMN reason TEXT")
+
+
 # Registry of all migrations
 MIGRATIONS: dict[int, type[Migration]] = {
     1: Migration1,
@@ -634,6 +721,8 @@ MIGRATIONS: dict[int, type[Migration]] = {
     14: Migration14,
     15: Migration15,
     16: Migration16,
+    17: Migration17,
+    18: Migration18,
 }
 
 

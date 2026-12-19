@@ -6,8 +6,16 @@ from pathlib import Path
 
 import pytest
 
-from akin_video_finder.persistence.repository import DatabaseRepository
-from akin_video_finder.persistence.schema import SCHEMA_VERSION, _apply_migration
+from akin_video_finder.persistence.repository import (
+    DISMISS_REASON_FALSE_POSITIVE,
+    DISMISS_REASON_KEEP_DUPLICATES,
+    DatabaseRepository,
+)
+from akin_video_finder.persistence.schema import (
+    SCHEMA_VERSION,
+    Migration18,
+    _apply_migration,
+)
 
 
 @pytest.fixture
@@ -56,6 +64,32 @@ class TestDismissedPairs:
         finally:
             reopened.close()
 
+    def test_dismissal_reason_roundtrips(self, repo: DatabaseRepository) -> None:
+        repo.dismiss_pair(
+            "e:\\vids\\a.mp4",
+            "e:\\vids\\b.mp4",
+            reason=DISMISS_REASON_KEEP_DUPLICATES,
+        )
+        repo.commit()
+
+        items = repo.get_dismissed_items()
+        assert len(items) == 1
+        assert items[0]["reason"] == DISMISS_REASON_KEEP_DUPLICATES
+
+    def test_a_dismissal_without_a_reason_stays_unrecorded(self, repo: DatabaseRepository) -> None:
+        repo.dismiss_pair("e:\\vids\\a.mp4", "e:\\vids\\b.mp4")
+        repo.commit()
+
+        assert repo.get_dismissed_items()[0]["reason"] is None
+
+    def test_an_unknown_reason_is_rejected(self, repo: DatabaseRepository) -> None:
+        with pytest.raises(ValueError):
+            repo.dismiss_pair("e:\\vids\\a.mp4", "e:\\vids\\b.mp4", reason="not-a-reason")
+        with pytest.raises(ValueError):
+            repo.dismiss_pairs(
+                [("e:\\vids\\a.mp4", "e:\\vids\\b.mp4")], reason="not-a-reason"
+            )
+
     def test_schema_version_includes_dismissed_table(self, repo: DatabaseRepository) -> None:
         version = repo.conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
         assert version == SCHEMA_VERSION
@@ -63,6 +97,8 @@ class TestDismissedPairs:
             "SELECT name FROM sqlite_master WHERE type='table' AND name='dismissed_pairs'"
         ).fetchone()
         assert table is not None
+        columns = [row[1] for row in repo.conn.execute("PRAGMA table_info(dismissed_pairs)")]
+        assert "reason" in columns
 
     def test_dismissal_does_not_touch_decisions_or_actions(
         self, repo: DatabaseRepository, tmp_path: Path
@@ -195,6 +231,22 @@ class TestBulkDismissPairs:
         repo.commit()
 
         assert repo.get_dismissed_pairs() == set()
+
+    def test_bulk_dismiss_applies_one_reason_to_every_row(
+        self, repo: DatabaseRepository
+    ) -> None:
+        repo.dismiss_pairs(
+            [
+                ("e:\\vids\\a.mp4", "e:\\vids\\b.mp4"),
+                ("e:\\vids\\c.mp4", "e:\\vids\\d.mp4"),
+            ],
+            reason=DISMISS_REASON_FALSE_POSITIVE,
+        )
+        repo.commit()
+
+        assert {item["reason"] for item in repo.get_dismissed_items()} == {
+            DISMISS_REASON_FALSE_POSITIVE
+        }
 
     def test_bulk_dismissed_pairs_appear_in_dismissed_items(self, repo: DatabaseRepository) -> None:
         repo.dismiss_pairs(
@@ -374,6 +426,32 @@ class TestContentDismissal:
         signature = repo.get_signature(file_id)
         assert signature is not None
         assert repo.get_content_keys([file_id]) == {file_id: signature["content_key"]}
+
+
+def test_migration_18_keeps_legacy_rows_without_a_reason(tmp_path: Path) -> None:
+    """Rows written before the split keep hiding and read as unrecorded."""
+    db = sqlite3.connect(tmp_path / "legacy.db")
+    db.execute(
+        "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, "
+        "applied_at TEXT, description TEXT)"
+    )
+    db.execute(
+        "CREATE TABLE dismissed_pairs (key_a TEXT NOT NULL, key_b TEXT NOT NULL, "
+        "created_at TEXT NOT NULL, PRIMARY KEY (key_a, key_b))"
+    )
+    db.execute(
+        "INSERT INTO dismissed_pairs (key_a, key_b, created_at) VALUES (?, ?, ?)",
+        ("e:\\vids\\a.mp4", "e:\\vids\\b.mp4", "2026-11-12T05:35:00"),
+    )
+    db.commit()
+
+    _apply_migration(db, 18, Migration18())
+
+    row = db.execute(
+        "SELECT key_a, key_b, reason FROM dismissed_pairs"
+    ).fetchone()
+    assert row == ("e:\\vids\\a.mp4", "e:\\vids\\b.mp4", None)
+    db.close()
 
 
 def test_migration_and_version_row_roll_back_together(tmp_path: Path) -> None:

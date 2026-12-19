@@ -113,6 +113,60 @@ FOF_NOCONFIRMATION: Final = 0x10
 FOF_SILENT: Final = 0x4
 FOF_NOERRORUI: Final = 0x400
 
+# SHAppBarMessage: the taskbar's registered rectangle and the edges it
+# reports. The registration survives auto-hide, so this is the only way to
+# learn the thickness of a bar the work area no longer reserves.
+ABM_GETTASKBARPOS: Final = 0x5
+ABE_LEFT: Final = 0
+ABE_TOP: Final = 1
+ABE_RIGHT: Final = 2
+ABE_BOTTOM: Final = 3
+
+
+def taskbar_edge_and_thickness() -> tuple[int, int] | None:
+    """The primary taskbar's edge and thickness, in physical pixels.
+
+    Returns:
+        ``(edge, thickness)``, with edge one of the ABE_* values, or None
+        on non-Windows or when the shell cannot answer. An auto-hidden
+        taskbar is still reported, which Qt's work area cannot do: Qt sees
+        the whole screen then, while the bar slides back in over it.
+    """
+    import sys
+
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class APPBARDATA(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("hWnd", wintypes.HWND),
+            ("uCallbackMessage", wintypes.UINT),
+            ("uEdge", wintypes.UINT),
+            ("rc", wintypes.RECT),
+            ("lParam", wintypes.LPARAM),
+        ]
+
+    data = APPBARDATA()
+    data.cbSize = ctypes.sizeof(data)
+    try:
+        answer = ctypes.windll.shell32.SHAppBarMessage(
+            ABM_GETTASKBARPOS, ctypes.byref(data)
+        )
+    except (AttributeError, OSError):
+        return None
+    if not answer:
+        return None
+    if data.uEdge in (ABE_LEFT, ABE_RIGHT):
+        thickness = data.rc.right - data.rc.left
+    else:
+        thickness = data.rc.bottom - data.rc.top
+    if thickness <= 0:
+        return None
+    return int(data.uEdge), int(thickness)
+
 
 def is_access_denied_error(error: OSError) -> bool:
     """Check if an OSError is an access-denied error.

@@ -110,13 +110,13 @@ def test_icon_and_decision_controls_carry_the_file(window):
     file_name = Path(card.file_row["original_path"]).name
     assert _ac_name(card.image_label.play_button) == "Open in player"
     assert card.image_label.play_button.accessibleDescription() == file_name
-    assert card.keep_button.accessibleName() == f"Keep {file_name}"
     assert card.remove_button.accessibleName() == f"Mark {file_name} for removal"
-
+    # The per-card Keep is gone: keep-duplicates is a pair-level outcome now.
+    assert not hasattr(card, "keep_button")
     card.set_decision("keep")
-    assert card.keep_button.accessibleName() == f"Kept: {file_name}"
+    assert card.kept_badge.text() == "✓ Kept"
     card.set_decision(None)
-    assert card.keep_button.accessibleName() == f"Keep {file_name}"
+    assert card.kept_badge.text() == ""
 
 
 def test_folder_check_cells_say_what_they_toggle(window):
@@ -146,11 +146,13 @@ def test_compare_dialog_has_a_focus_anchor(window, qapp):
     try:
         for button in (
             dialog.close_button,
+            dialog.marked_button,
             dialog.details_button,
             dialog.prev_button,
             dialog.next_button,
             dialog.undo_button,
-            dialog.ignore_button,
+            dialog.keep_duplicates_button,
+            dialog.false_positive_button,
         ):
             assert button.focusPolicy() != Qt.FocusPolicy.NoFocus
             assert button.accessibleName()
@@ -158,7 +160,7 @@ def test_compare_dialog_has_a_focus_anchor(window, qapp):
         # The reviewer starts where the reviewer acts
         assert QApplication.focusWidget() is dialog.next_button
         for card in dialog._dialog_cards:
-            for control in (card.image_label.play_button, card.keep_button, card.remove_button):
+            for control in (card.image_label.play_button, card.remove_button):
                 assert control.focusPolicy() != Qt.FocusPolicy.NoFocus
     finally:
         dialog.close()
@@ -224,7 +226,7 @@ def _dismiss(win, repo, ids):
 def test_ignored_row_acts_on_enter_and_space(window, qapp):
     win, repo, ids = window
     _dismiss(win, repo, ids)
-    dialog = gui_app.DismissedDialog(win)
+    dialog = gui_app.HiddenPairsDialog(win)
     dialog.show()
     qapp.processEvents()
     try:
@@ -236,7 +238,7 @@ def test_ignored_row_acts_on_enter_and_space(window, qapp):
         assert dialog._undo_selected.isEnabled()
 
         # Enter on the Action column shows the pair again, like a click
-        dialog.table.setCurrentCell(0, 4)
+        dialog.table.setCurrentCell(0, 5)
         QTest.keyClick(dialog.table, Qt.Key_Return)
         assert repo.get_dismissed_items() == []
     finally:
@@ -247,16 +249,16 @@ def test_ignored_row_acts_on_enter_and_space(window, qapp):
 def test_ignored_cells_have_accessible_names(window, qapp):
     win, repo, ids = window
     _dismiss(win, repo, ids)
-    dialog = gui_app.DismissedDialog(win)
+    dialog = gui_app.HiddenPairsDialog(win)
     try:
-        assert dialog.table.accessibleName() == "Ignored pairs"
+        assert dialog.table.accessibleName() == "Hidden matches"
         name_a = Path(win.files[ids[0]]["original_path"]).name
         name_b = Path(win.files[ids[1]]["original_path"]).name
         assert (
             dialog.table.item(0, 0).data(Qt.ItemDataRole.AccessibleTextRole)
             == f"Show {name_a} and {name_b} again"
         )
-        assert dialog.table.item(0, 4).data(Qt.ItemDataRole.AccessibleTextRole) == "Show again"
+        assert dialog.table.item(0, 5).data(Qt.ItemDataRole.AccessibleTextRole) == "Show again"
     finally:
         dialog.close()
         dialog.deleteLater()

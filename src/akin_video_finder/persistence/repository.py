@@ -19,6 +19,15 @@ from akin_video_finder.persistence.schema import initialize_database
 # SQLite allows 999 bound parameters by default; stay well inside it
 _DELETE_CHUNK = 500
 
+# Why a pair was hidden. A NULL reason is a row written before the split
+# between the two outcomes; it is never backfilled, because the old action
+# could not tell them apart.
+DISMISS_REASON_KEEP_DUPLICATES = "keep_duplicates"
+DISMISS_REASON_FALSE_POSITIVE = "false_positive"
+DISMISS_REASONS: frozenset[str] = frozenset(
+    {DISMISS_REASON_KEEP_DUPLICATES, DISMISS_REASON_FALSE_POSITIVE}
+)
+
 
 class DatabaseRepository:
     """Repository for database operations."""
@@ -534,6 +543,25 @@ class DatabaseRepository:
         )
         row = cursor.fetchone()
         return dict(row) if row else None
+
+    def get_probe_metadata_many(
+        self, file_ids: Iterable[int]
+    ) -> dict[int, dict[str, Any]]:
+        """Load cached probe rows for a page of files in one query."""
+        ids = list(file_ids)
+        if not ids:
+            return {}
+        rows: dict[int, dict[str, Any]] = {}
+        # Chunked to stay inside SQLite's default parameter limit.
+        for start in range(0, len(ids), 400):
+            chunk = ids[start : start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            cursor = self.conn.execute(
+                f"SELECT * FROM probe_metadata WHERE file_id IN ({placeholders})",
+                chunk,
+            )
+            rows.update({int(row["file_id"]): dict(row) for row in cursor.fetchall()})
+        return rows
 
     def delete_probe_metadata(self, file_id: int) -> None:
         """Drop a file's cached probe so the next scan retries it."""
@@ -1200,6 +1228,24 @@ class DatabaseRepository:
             keys.update({row[0]: row[1] for row in cursor.fetchall()})
         return keys
 
+    def get_exact_hashes(self, file_ids: Iterable[int]) -> dict[int, str]:
+        """SHA-256 values for the given files, for removed-content matching."""
+        ids = list(file_ids)
+        if not ids:
+            return {}
+        hashes: dict[int, str] = {}
+        # Chunked to stay inside SQLite's default parameter limit.
+        for start in range(0, len(ids), 400):
+            chunk = ids[start : start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            cursor = self.conn.execute(
+                f"SELECT file_id, sha256 FROM exact_hashes"
+                f" WHERE file_id IN ({placeholders})",
+                chunk,
+            )
+            hashes.update({int(row[0]): str(row[1]) for row in cursor.fetchall()})
+        return hashes
+
     def get_content_keys_for_path_keys(self, path_keys: Iterable[str]) -> dict[str, str]:
         """Content keys for the given normalized path keys.
 
@@ -1291,6 +1337,198 @@ class DatabaseRepository:
         result = cursor.lastrowid
         assert result is not None
         return result
+
+    # Reusable pair verdicts
+
+    def get_pair_verdict(
+        self,
+        file_a_id: int,
+        file_b_id: int,
+        algorithm_version: str,
+        config_fingerprint: str,
+        is_trim: bool,
+        size_a: int,
+        mtime_a: int,
+        size_b: int,
+        mtime_b: int,
+    ) -> dict[str, Any] | None:
+        """Return a cached ordinary pair verdict when its inputs still match.
+
+        The stored orientation matters: evidence carries side-specific
+        coverage values, so a reversed candidate pair misses the cache rather
+        than showing A's coverage on B. File size and mtime are checked as
+        well as the ids, so a file replaced in place cannot inherit an old
+        verdict.
+        """
+        row = self.conn.execute(
+            """
+            SELECT * FROM pair_verdicts
+            WHERE file_a_id = ? AND file_b_id = ?
+              AND algorithm_version = ? AND config_fingerprint = ?
+              AND is_trim = ?
+            """,
+            (file_a_id, file_b_id, algorithm_version, config_fingerprint, 1 if is_trim else 0),
+        ).fetchone()
+        if row is None:
+            return None
+        if (
+            row["size_a"] != size_a
+            or row["mtime_a"] != mtime_a
+            or row["size_b"] != size_b
+            or row["mtime_b"] != mtime_b
+        ):
+            self.conn.execute(
+                """
+                DELETE FROM pair_verdicts
+                WHERE file_a_id = ? AND file_b_id = ?
+                  AND algorithm_version = ? AND config_fingerprint = ?
+                  AND is_trim = ?
+                """,
+                (file_a_id, file_b_id, algorithm_version, config_fingerprint, 1 if is_trim else 0),
+            )
+            return None
+        return dict(row)
+
+    def upsert_pair_verdict(
+        self,
+        file_a_id: int,
+        file_b_id: int,
+        algorithm_version: str,
+        config_fingerprint: str,
+        is_trim: bool,
+        classification: str,
+        match_fraction: float,
+        mean_frame_distance: float,
+        frames_compared: int,
+        duration_difference: float | None,
+        evidence: str | None,
+        size_a: int,
+        mtime_a: int,
+        size_b: int,
+        mtime_b: int,
+    ) -> None:
+        """Store a reusable ordinary pair verdict (never an offset hit)."""
+        now = datetime.now(UTC).isoformat()
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO pair_verdicts (
+                file_a_id, file_b_id, algorithm_version, config_fingerprint,
+                is_trim, classification, match_fraction, mean_frame_distance,
+                frames_compared, duration_difference, evidence,
+                size_a, mtime_a, size_b, mtime_b, computed_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                file_a_id,
+                file_b_id,
+                algorithm_version,
+                config_fingerprint,
+                1 if is_trim else 0,
+                classification,
+                match_fraction,
+                mean_frame_distance,
+                frames_compared,
+                duration_difference,
+                evidence,
+                size_a,
+                mtime_a,
+                size_b,
+                mtime_b,
+                now,
+            ),
+        )
+
+    # Removed-content memory
+
+    def remember_deleted_content(self, file_id: int) -> bool:
+        """Remember the content identity of a file removed through the app."""
+        content = self.conn.execute(
+            "SELECT content_key FROM content_signatures WHERE file_id = ?",
+            (file_id,),
+        ).fetchone()
+        hash_row = self.conn.execute(
+            "SELECT sha256 FROM exact_hashes WHERE file_id = ?",
+            (file_id,),
+        ).fetchone()
+        content_key_value = content["content_key"] if content else None
+        sha256_value = hash_row["sha256"] if hash_row else None
+        if not content_key_value and not sha256_value:
+            return False
+        # Remember content only when no present copy of it remains. Removing
+        # one of two identical files must not hide every pair involving the
+        # keeper they both share a content key with; the memory is for
+        # content that actually left the library.
+        if content_key_value:
+            other = self.conn.execute(
+                """
+                SELECT 1 FROM content_signatures cs
+                JOIN files f ON f.id = cs.file_id
+                WHERE cs.content_key = ? AND cs.file_id != ?
+                  AND f.presence = 'present'
+                LIMIT 1
+                """,
+                (content_key_value, file_id),
+            ).fetchone()
+            if other:
+                return False
+        elif sha256_value:
+            other = self.conn.execute(
+                """
+                SELECT 1 FROM exact_hashes h
+                JOIN files f ON f.id = h.file_id
+                WHERE h.sha256 = ? AND h.file_id != ?
+                  AND f.presence = 'present'
+                LIMIT 1
+                """,
+                (sha256_value, file_id),
+            ).fetchone()
+            if other:
+                return False
+        file_row = self.conn.execute(
+            "SELECT original_path, size FROM files WHERE id = ?",
+            (file_id,),
+        ).fetchone()
+        now = datetime.now(UTC).isoformat()
+        # A content key is the stable identity; fall back to the exact digest
+        # so an exact-only file still leaves a trace.
+        key = content_key_value or f"sha256:{sha256_value}"
+        self.conn.execute(
+            """
+            INSERT INTO deleted_content (
+                content_key, sha256, source_path, file_size, removed_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(content_key) DO UPDATE SET
+                sha256 = excluded.sha256,
+                source_path = excluded.source_path,
+                file_size = excluded.file_size,
+                removed_at = excluded.removed_at
+            """,
+            (
+                key,
+                sha256_value,
+                file_row["original_path"] if file_row else None,
+                file_row["size"] if file_row else None,
+                now,
+            ),
+        )
+        return True
+
+    def get_deleted_content_keys(self) -> set[str]:
+        """Every content key remembered as removed."""
+        rows = self.conn.execute("SELECT content_key FROM deleted_content").fetchall()
+        return {str(row[0]) for row in rows}
+
+    def get_deleted_content_count(self) -> int:
+        """How many removed-content identities are remembered."""
+        row = self.conn.execute("SELECT COUNT(*) FROM deleted_content").fetchone()
+        return int(row[0]) if row else 0
+
+    def clear_deleted_content(self) -> int:
+        """Forget every remembered removed content identity."""
+        cursor = self.conn.execute("DELETE FROM deleted_content")
+        return int(cursor.rowcount)
 
     def get_comparison_counts(self, scan_id: int) -> dict[str, int]:
         """Pair-comparison counts by classification for a scan."""
@@ -1394,43 +1632,66 @@ class DatabaseRepository:
         )
         return {row["file_id"]: row["decision"] for row in cursor.fetchall()}
 
-    def dismiss_pair(self, key_a: str, key_b: str) -> None:
-        """Mark a pair of normalized path keys as a false positive.
+    def dismiss_pair(
+        self,
+        key_a: str,
+        key_b: str,
+        *,
+        reason: str | None = None,
+    ) -> None:
+        """Hide a pair of normalized path keys from this and future scans.
 
         The pair is stored sorted so (a,b) and (b,a) are the same row.
-        Dismissed pairs are permanent and scan-independent.
+        Dismissals are permanent and scan-independent.
+
+        Args:
+            key_a: One normalized path key of the pair.
+            key_b: The other normalized path key.
+            reason: Why the pair was hidden — ``keep_duplicates`` or
+                ``false_positive``. ``None`` records no reason.
         """
+        if reason is not None and reason not in DISMISS_REASONS:
+            raise ValueError(f"unknown dismissal reason: {reason!r}")
         a, b = sorted((key_a, key_b))
         self.conn.execute(
             """
-            INSERT OR IGNORE INTO dismissed_pairs (key_a, key_b, created_at)
-            VALUES (?, ?, ?)
+            INSERT OR IGNORE INTO dismissed_pairs (key_a, key_b, created_at, reason)
+            VALUES (?, ?, ?, ?)
             """,
-            (a, b, datetime.now(UTC).isoformat()),
+            (a, b, datetime.now(UTC).isoformat(), reason),
         )
 
-    def dismiss_pairs(self, pairs: Iterable[tuple[str, str]]) -> int:
-        """Dismiss many pairs at once, permanently.
+    def dismiss_pairs(
+        self,
+        pairs: Iterable[tuple[str, str]],
+        *,
+        reason: str | None = None,
+    ) -> int:
+        """Hide many pairs at once, permanently.
 
         Each pair is stored sorted so (a,b) and (b,a) are the same row.
         Duplicates within the input collapse to one row.
 
         Args:
             pairs: Iterable of ``(path_key_a, path_key_b)`` pairs.
+            reason: Why the pairs were hidden — ``keep_duplicates`` or
+                ``false_positive``. ``None`` records no reason.
 
         Returns:
             Number of distinct pairs written.
         """
+        if reason is not None and reason not in DISMISS_REASONS:
+            raise ValueError(f"unknown dismissal reason: {reason!r}")
         rows = sorted({tuple(sorted((a, b))) for a, b in pairs})
         if not rows:
             return 0
         now = datetime.now(UTC).isoformat()
         self.conn.executemany(
             """
-            INSERT OR IGNORE INTO dismissed_pairs (key_a, key_b, created_at)
-            VALUES (?, ?, ?)
+            INSERT OR IGNORE INTO dismissed_pairs (key_a, key_b, created_at, reason)
+            VALUES (?, ?, ?, ?)
             """,
-            [(a, b, now) for a, b in rows],
+            [(a, b, now, reason) for a, b in rows],
         )
         return len(rows)
 
@@ -1513,7 +1774,7 @@ class DatabaseRepository:
         return cursor.fetchone() is not None
 
     def get_dismissed_items(self) -> list[dict[str, Any]]:
-        """All ignored pairs, newest first.
+        """All hidden pairs, newest first, with the reason when recorded.
 
         Legacy ``dismissed_groups`` rows are not listed: groups no longer
         exist, so there is nothing to un-ignore.
@@ -1525,8 +1786,11 @@ class DatabaseRepository:
                 "key_b": row["key_b"],
                 "member_keys": sorted((row["key_a"], row["key_b"])),
                 "created_at": row["created_at"],
+                "reason": row["reason"],
             }
-            for row in self.conn.execute("SELECT key_a, key_b, created_at FROM dismissed_pairs")
+            for row in self.conn.execute(
+                "SELECT key_a, key_b, created_at, reason FROM dismissed_pairs"
+            )
         ]
         items.sort(key=lambda i: i["created_at"], reverse=True)
         return items

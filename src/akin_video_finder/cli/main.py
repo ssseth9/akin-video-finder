@@ -245,7 +245,7 @@ def scan(
     def handle_interrupt() -> None:
         typer.echo("\nInterrupting scan...")
         scan_service.cancel()
-        typer.echo("Waiting for in-flight operations to complete...")
+        typer.echo("Cancelling the operation in flight...")
 
     import signal
 

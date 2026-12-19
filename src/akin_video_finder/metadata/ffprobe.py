@@ -9,10 +9,12 @@ from typing import Any
 
 from akin_video_finder.core.models import (
     AudioStreamInfo,
+    CancellationToken,
     ContainerMetadata,
     FileMetadata,
     ProbeResult,
     ProbeStatus,
+    ScanInterruptedError,
     VideoStreamInfo,
 )
 from akin_video_finder.metadata.process import kill_process_tree as _kill_process_tree
@@ -214,6 +216,7 @@ def probe_file(
     ffprobe_path: str = "ffprobe",
     timeout_seconds: int = 60,
     max_stderr_bytes: int = 8192,
+    cancellation_token: CancellationToken | None = None,
 ) -> ProbeResult:
     """Probe a video file with FFprobe.
 
@@ -222,11 +225,13 @@ def probe_file(
         ffprobe_path: Path to FFprobe executable.
         timeout_seconds: Timeout in seconds.
         max_stderr_bytes: Maximum stderr bytes to capture.
+        cancellation_token: Token whose pause or cancel kills the probe.
 
     Returns:
         ProbeResult with metadata or error information.
 
     Raises:
+        ScanInterruptedError: If a pause or cancel killed the probe.
         FFprobeTimeoutError: If FFprobe times out.
         FFprobeExecutionError: If FFprobe execution fails.
     """
@@ -251,48 +256,57 @@ def probe_file(
             else 0,
         )
 
-        timed_out = threading.Event()
+        guard = (
+            cancellation_token.watch_interrupt(lambda: _kill_process_tree(process))
+            if cancellation_token is not None
+            else contextlib.nullcontext()
+        )
+        with guard as watch:
+            timed_out = threading.Event()
 
-        def _on_timeout() -> None:
-            timed_out.set()
-            _kill_process_tree(process)
+            def _on_timeout() -> None:
+                timed_out.set()
+                _kill_process_tree(process)
 
-        watchdog = threading.Timer(timeout_seconds, _on_timeout)
-        watchdog.daemon = True
-        watchdog.start()
+            watchdog = threading.Timer(timeout_seconds, _on_timeout)
+            watchdog.daemon = True
+            watchdog.start()
 
-        # Read stdout directly and cap stderr while it arrives. communicate()
-        # buffered the whole stderr stream before slicing it, so a chatty
-        # decoder could grow memory without bound.
-        stderr_parts: list[bytes] = []
-        stderr_total = 0
+            # Read stdout directly and cap stderr while it arrives. communicate()
+            # buffered the whole stderr stream before slicing it, so a chatty
+            # decoder could grow memory without bound.
+            stderr_parts: list[bytes] = []
+            stderr_total = 0
 
-        def _read_stderr() -> None:
-            nonlocal stderr_total
-            stream = process.stderr
-            if stream is None:
-                return
+            def _read_stderr() -> None:
+                nonlocal stderr_total
+                stream = process.stderr
+                if stream is None:
+                    return
+                try:
+                    while chunk := stream.read(65536):
+                        if stderr_total >= max_stderr_bytes:
+                            continue
+                        keep = chunk[: max_stderr_bytes - stderr_total]
+                        stderr_parts.append(keep)
+                        stderr_total += len(keep)
+                except (OSError, ValueError):
+                    return
+
+            stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
+            stderr_thread.start()
             try:
-                while chunk := stream.read(65536):
-                    if stderr_total >= max_stderr_bytes:
-                        continue
-                    keep = chunk[: max_stderr_bytes - stderr_total]
-                    stderr_parts.append(keep)
-                    stderr_total += len(keep)
+                stdout = process.stdout.read() if process.stdout is not None else b""
             except (OSError, ValueError):
-                return
+                stdout = b""
+            with contextlib.suppress(OSError, ValueError):
+                process.wait()
+            stderr_thread.join(timeout=5)
+            stderr = b"".join(stderr_parts)
+            watchdog.cancel()
 
-        stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
-        stderr_thread.start()
-        try:
-            stdout = process.stdout.read() if process.stdout is not None else b""
-        except (OSError, ValueError):
-            stdout = b""
-        with contextlib.suppress(OSError, ValueError):
-            process.wait()
-        stderr_thread.join(timeout=5)
-        stderr = b"".join(stderr_parts)
-        watchdog.cancel()
+        if watch is not None and watch.interrupted:
+            raise ScanInterruptedError(f"FFprobe interrupted for {file_path}")
 
         if timed_out.is_set():
             return ProbeResult(

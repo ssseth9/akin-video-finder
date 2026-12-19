@@ -4,7 +4,7 @@ import hashlib
 import logging
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -26,10 +26,12 @@ from akin_video_finder.core.models import (
     ProbeStatus,
     ProgressEvent,
     RootAvailability,
+    ScanInterruptedError,
     ScanStatus,
 )
 from akin_video_finder.core.path_utils import get_path_key
 from akin_video_finder.discovery.scanner import DiscoveryError, FileScanner
+from akin_video_finder.infrastructure.cpu import resolve_worker_count
 from akin_video_finder.metadata.ffprobe import PROBE_ALGORITHM_VERSION, ProbeResult, probe_file
 from akin_video_finder.persistence.repository import DatabaseRepository
 
@@ -66,16 +68,26 @@ def config_fingerprint(config: Config) -> str:
         for key, value in asdict(config.matching).items()
         if key not in _FINGERPRINT_IGNORED_MATCHING
     )
-    payload = repr(
-        (
-            config.roots,
-            config.video_extensions,
-            config.include_patterns,
-            config.exclude_patterns,
-            config.follow_symlinks,
-            matching,
+    # New filters are appended only when they are active. A config that keeps
+    # the defaults fingerprints exactly as it did before these options
+    # existed, so an upgrade does not mark every saved result stale.
+    payload_items: list[object] = [
+        config.roots,
+        config.video_extensions,
+        config.include_patterns,
+        config.exclude_patterns,
+        config.follow_symlinks,
+        matching,
+    ]
+    if config.min_size_bytes or config.max_size_bytes or config.include_path_contains:
+        payload_items.append(
+            (
+                config.min_size_bytes,
+                config.max_size_bytes,
+                config.include_path_contains,
+            )
         )
-    )
+    payload = repr(tuple(payload_items))
     digest = hashlib.md5(payload.encode()).hexdigest()
     return f"{FINGERPRINT_VERSION}:{digest}"
 
@@ -148,6 +160,27 @@ class ScanService:
         Returns:
             Scan result summary.
         """
+        # The configured pools are upper bounds, not promises. A machine that
+        # is already busy gets a smaller pool so a scan cannot make every
+        # other application stutter. The cap is decided once per scan.
+        probe_workers = resolve_worker_count(self.config.ffprobe.worker_count)
+        signature_workers = resolve_worker_count(self.config.matching.signature_workers)
+        configured_probe = self.config.ffprobe.worker_count
+        configured_signature = self.config.matching.signature_workers
+        self.config = replace(
+            self.config,
+            ffprobe=replace(self.config.ffprobe, worker_count=probe_workers),
+            matching=replace(
+                self.config.matching, signature_workers=signature_workers
+            ),
+        )
+        logger.info(
+            "Scan worker cap: %d probe, %d signature (configured %d/%d)",
+            probe_workers,
+            signature_workers,
+            configured_probe,
+            configured_signature,
+        )
         # Create scan record
         scan_id = self.repository.create_scan(
             application_version=__version__,
@@ -172,6 +205,7 @@ class ScanService:
 
         try:
             for root_config in self.config.roots:
+                self.cancellation_token.wait_if_paused()
                 if self.cancellation_token.is_cancelled():
                     self.repository.update_scan_status(
                         scan_id,
@@ -201,6 +235,7 @@ class ScanService:
                         "fingerprint_cache_hits": 0,
                         "candidate_pairs": 0,
                         "comparisons": 0,
+                        "comparison_cache_hits": 0,
                         "duration_pruned": 0,
                         "very_likely": 0,
                         "possible": 0,
@@ -292,6 +327,7 @@ class ScanService:
                 "head_bag_cache_hits": perceptual_result.head_bag_cache_hits,
                 "candidate_pairs": perceptual_result.candidate_pairs,
                 "comparisons": perceptual_result.comparisons,
+                "comparison_cache_hits": perceptual_result.comparison_cache_hits,
                 "duration_pruned": perceptual_result.duration_pruned,
                 "very_likely": perceptual_result.very_likely,
                 "possible": perceptual_result.possible,
@@ -368,6 +404,9 @@ class ScanService:
             exclude_patterns=self.config.exclude_patterns,
             follow_symlinks=self.config.follow_symlinks,
             include_hidden=self.config.include_hidden,
+            min_size_bytes=self.config.min_size_bytes,
+            max_size_bytes=self.config.max_size_bytes,
+            include_path_contains=self.config.include_path_contains,
         )
 
         discovered_files = []
@@ -392,10 +431,14 @@ class ScanService:
         self.repository.update_root_scan_state(root_scan_state_id, discovery_completed=True)
 
         # Process discovered files
-        return self._process_files(scan_id, root_id, discovered_files)
+        return self._process_files(scan_id, root_id, discovered_files, root_config.path)
 
     def _process_files(
-        self, scan_id: int, root_id: int, discovered_files: list[DiscoveredFile]
+        self,
+        scan_id: int,
+        root_id: int,
+        discovered_files: list[DiscoveredFile],
+        root_path: str | None = None,
     ) -> RootScanStats:
         """Process discovered files.
 
@@ -431,9 +474,10 @@ class ScanService:
             for discovered_file in discovered_files
             if self._needs_probe(discovered_file, previous_files)
         ]
-        probes = self._probe_files(probe_targets)
+        probes = self._probe_files(probe_targets, root_path)
 
         for discovered_file in discovered_files:
+            self.cancellation_token.wait_if_paused()
             if self.cancellation_token.is_cancelled():
                 break
 
@@ -461,7 +505,7 @@ class ScanService:
                 phase="probing",
                 completed_count=total_files,
                 total_count=total_files,
-                current_root=f"Root {root_id}",
+                current_root=root_path or f"Root {root_id}",
                 message=f"Processed {total_files} files ({cache_hits} unchanged)",
             )
         )
@@ -501,7 +545,11 @@ class ScanService:
             cached_probe,
         )
 
-    def _probe_files(self, targets: list[DiscoveredFile]) -> dict[str, ProbeResult | None]:
+    def _probe_files(
+        self,
+        targets: list[DiscoveredFile],
+        root_path: str | None = None,
+    ) -> dict[str, ProbeResult | None]:
         """Probe files on the configured pool, keyed by normalized path.
 
         Probing is pure latency — an ffprobe process spawn per file — so it
@@ -522,21 +570,30 @@ class ScanService:
         window = max(workers * 4, 8)
 
         def _probe(discovered_file: DiscoveredFile) -> ProbeResult | None:
-            try:
-                return probe_file(
-                    file_path=Path(discovered_file.original_path),
-                    ffprobe_path=ffprobe_path,
-                    timeout_seconds=timeout_seconds,
-                    max_stderr_bytes=max_stderr_bytes,
-                )
-            except Exception:
-                logger.exception(f"FFprobe crashed for {discovered_file.original_path}")
-                return None
+            while True:
+                self.cancellation_token.wait_if_paused()
+                if self.cancellation_token.is_cancelled():
+                    return None
+                try:
+                    return probe_file(
+                        file_path=Path(discovered_file.original_path),
+                        ffprobe_path=ffprobe_path,
+                        timeout_seconds=timeout_seconds,
+                        max_stderr_bytes=max_stderr_bytes,
+                        cancellation_token=self.cancellation_token,
+                    )
+                except ScanInterruptedError:
+                    # Pause holds at the wait above and re-probes; stop returns.
+                    continue
+                except Exception:
+                    logger.exception(f"FFprobe crashed for {discovered_file.original_path}")
+                    return None
 
         results: dict[str, ProbeResult | None] = {}
         done = 0
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for start in range(0, total, window):
+                self.cancellation_token.wait_if_paused()
                 if self.cancellation_token.is_cancelled():
                     break
                 chunk = targets[start : start + window]
@@ -550,6 +607,7 @@ class ScanService:
                             phase="probing",
                             completed_count=done,
                             total_count=total,
+                            current_root=root_path,
                             current_path=discovered_file.original_path,
                             message=f"Probing {done}/{total}",
                         )
@@ -774,6 +832,18 @@ class ScanService:
     def cancel(self) -> None:
         """Cancel the current scan."""
         self.cancellation_token.cancel()
+
+    def pause(self) -> None:
+        """Pause now, cancelling the work in flight."""
+        self.cancellation_token.pause()
+
+    def resume(self) -> None:
+        """Resume a paused scan."""
+        self.cancellation_token.resume()
+
+    def is_paused(self) -> bool:
+        """Whether the scan is paused."""
+        return self.cancellation_token.is_paused()
 
     def _compute_config_fingerprint(self) -> str:
         """Compute a fingerprint of the configuration.

@@ -30,6 +30,7 @@ def no_decode(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
         sample_rate: int,
         ffmpeg_path: str,
         timeout_seconds: int,
+        cancellation_token: object = None,
     ) -> None:
         attempted.append(file_path)
         return None
@@ -49,6 +50,7 @@ def fixed_pcm(monkeypatch: pytest.MonkeyPatch):
         sample_rate: int,
         ffmpeg_path: str,
         timeout_seconds: int,
+        cancellation_token: object = None,
     ) -> np.ndarray:
         t = np.arange(2048, dtype=np.float32) / sample_rate
         return np.sin(2.0 * np.pi * 440.0 * t)

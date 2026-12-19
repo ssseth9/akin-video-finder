@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.gui.app import SheetLoader  # noqa: E402
+from akin_video_finder.reporting.sheets import sheet_name  # noqa: E402
 
 
 @pytest.fixture()
@@ -81,7 +82,7 @@ class TestOrdering:
         loader.request(_row(1), 10.0)  # interactive request on same file
         # New generation owns the pending entry; the old queue entry is
         # stale and gets skipped when pulled
-        assert loader.pending[loader.sheets_dir / "file_1_1.jpg"][2] > old_seq
+        assert loader.pending[loader.sheets_dir / sheet_name(_row(1))][2] > old_seq
         assert _drain(loader) == [("render", 1), ("stale", 1)]
 
     def test_warmup_never_supersedes_queued(self, loader):
@@ -101,7 +102,7 @@ class TestExpiryAndFailure:
 
     def test_inflight_job_expires(self, loader):
         loader.request(_row(1), 10.0)
-        path = loader.sheets_dir / "file_1_1.jpg"
+        path = loader.sheets_dir / sheet_name(_row(1))
         fid, _dl, seq, prio = loader.pending[path]
         # Simulate a worker having pulled it long past the deadline
         loader.pending[path] = (fid, time.monotonic() - 1, seq, prio)
@@ -120,7 +121,7 @@ class TestExpiryAndFailure:
         assert not loader.failed  # retry budget not spent on missing
 
     def test_cached_sheet_emits_ready(self, loader):
-        path = loader.sheets_dir / "file_1_1.jpg"
+        path = loader.sheets_dir / sheet_name(_row(1))
         path.write_bytes(b"x")
         ready = []
         loader.sheet_ready.connect(lambda fid, p: ready.append(fid))
@@ -129,7 +130,7 @@ class TestExpiryAndFailure:
         assert loader._sheet_queue.empty()
 
     def test_retry_budget_suppresses_then_decays(self, loader):
-        path = loader.sheets_dir / "file_1_1.jpg"
+        path = loader.sheets_dir / sheet_name(_row(1))
         loader.failed[path] = (loader._max_attempts, time.monotonic())
         failed = []
         loader.sheet_failed.connect(failed.append)
@@ -239,7 +240,7 @@ class TestSerializedRendering:
         assert started.wait(5)
         loader.request(good, 10.0)
 
-        path = loader.sheets_dir / f"file_{stuck['id']}_1.jpg"
+        path = loader.sheets_dir / sheet_name(stuck)
         fid, _deadline, seq, prio = loader.pending[path]
         loader.pending[path] = (fid, time.monotonic() - 1, seq, prio)
         loader._expire_pending()

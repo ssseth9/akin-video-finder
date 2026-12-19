@@ -1,6 +1,6 @@
 """The card's facts share one strip.
 
-All five metric chips keep to one line, and the verdict badge sits at the
+All six metric chips keep to one line, and the verdict badge sits at the
 right end of that same line instead of on a row of its own beneath it. The
 strip is what gives the cards a fixed height, so a badge appearing on one
 copy cannot move its buttons out of line with the peer's.
@@ -35,6 +35,7 @@ def _probe() -> dict:
         "primary_video_width": 1920,
         "primary_video_height": 1080,
         "primary_video_codec": "h264",
+        "primary_video_fps": "25/1",
     }
 
 
@@ -62,7 +63,7 @@ def test_every_metric_chip_shares_one_row(qapp):
     card = _card()
     chips = card.findChildren(QLabel, "metricChip")
 
-    assert len(chips) == 5
+    assert len(chips) == 6
     assert len({chip.geometry().top() for chip in chips}) == 1
     assert all(chip.geometry().right() <= card.width() for chip in chips)
 

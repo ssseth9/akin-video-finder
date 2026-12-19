@@ -17,6 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
+from akin_video_finder.core.models import CancellationToken
 from akin_video_finder.metadata.frames import run_ffmpeg_bounded
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,7 @@ def _decode_pcm(
     sample_rate: int,
     ffmpeg_path: str,
     timeout_seconds: int,
+    cancellation_token: CancellationToken | None = None,
 ) -> np.ndarray | None:
     """Decode a mono PCM window as float32 samples, or None on failure."""
     args = [
@@ -73,7 +75,9 @@ def _decode_pcm(
     result = None
     for _ in range(2):
         try:
-            result = run_ffmpeg_bounded(args, timeout_seconds)
+            result = run_ffmpeg_bounded(
+                args, timeout_seconds, cancellation_token=cancellation_token
+            )
             break
         except subprocess.TimeoutExpired:
             time.sleep(0.5)
@@ -119,6 +123,7 @@ def extract_audio_signature(
     window_seconds: float = 2.0,
     sample_rate: int = 11025,
     bands: int = 32,
+    cancellation_token: CancellationToken | None = None,
 ) -> tuple[bytes | None, int, str | None]:
     """Extract the audio signature for a file.
 
@@ -136,7 +141,15 @@ def extract_audio_signature(
     vectors: list[np.ndarray] = []
     consecutive_failures = 0
     for t in starts:
-        pcm = _decode_pcm(file_path, t, window_seconds, sample_rate, ffmpeg_path, timeout_seconds)
+        pcm = _decode_pcm(
+            file_path,
+            t,
+            window_seconds,
+            sample_rate,
+            ffmpeg_path,
+            timeout_seconds,
+            cancellation_token=cancellation_token,
+        )
         if pcm is None:
             # Same fail-fast as frame extraction: a broken file makes
             # every window cost a full timeout — bail after a few

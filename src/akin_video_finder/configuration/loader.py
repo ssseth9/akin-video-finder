@@ -10,6 +10,7 @@ from typing import Any
 
 from akin_video_finder.configuration.models import (
     ActionsConfig,
+    AppearanceConfig,
     Config,
     ConfigValidationError,
     DatabaseConfig,
@@ -146,6 +147,9 @@ def _parse_config(data: dict[str, Any]) -> Config:
         "video_extensions",
         "include_patterns",
         "exclude_patterns",
+        "min_size_bytes",
+        "max_size_bytes",
+        "include_path_contains",
         "follow_symlinks",
         "include_hidden",
         "logging",
@@ -155,6 +159,7 @@ def _parse_config(data: dict[str, Any]) -> Config:
         "matching",
         "keeper",
         "actions",
+        "appearance",
     }
     for key in data:
         if key not in known_top_level:
@@ -201,6 +206,24 @@ def _parse_config(data: dict[str, Any]) -> Config:
             raise ValueError("'exclude_patterns' must be a list of strings")
         if not all(isinstance(p, str) for p in exclude_patterns):
             raise ValueError("'exclude_patterns' must be a list of strings")
+
+    min_size_bytes = data.get("min_size_bytes", 0)
+    if not isinstance(min_size_bytes, int) or isinstance(min_size_bytes, bool):
+        raise ValueError("'min_size_bytes' must be an integer")
+    if min_size_bytes < 0:
+        raise ValueError("'min_size_bytes' cannot be negative")
+
+    max_size_bytes = data.get("max_size_bytes", 0)
+    if not isinstance(max_size_bytes, int) or isinstance(max_size_bytes, bool):
+        raise ValueError("'max_size_bytes' must be an integer")
+    if max_size_bytes < 0:
+        raise ValueError("'max_size_bytes' cannot be negative")
+    if max_size_bytes and max_size_bytes < min_size_bytes:
+        raise ValueError("'max_size_bytes' must be zero or at least 'min_size_bytes'")
+
+    include_path_contains = data.get("include_path_contains", "")
+    if not isinstance(include_path_contains, str):
+        raise ValueError("'include_path_contains' must be a string")
 
     follow_symlinks = data.get("follow_symlinks", False)
     if not isinstance(follow_symlinks, bool):
@@ -354,10 +377,35 @@ def _parse_config(data: dict[str, Any]) -> Config:
         raise ValueError("'actions.protected_paths' must be a list of strings")
     actions_config = ActionsConfig(protected_paths=list(protected_paths))
 
+    appearance_data = data.get("appearance", {})
+    if not isinstance(appearance_data, dict):
+        raise ValueError("'appearance' must be a dictionary")
+    for key in appearance_data:
+        if key not in {"theme", "scale", "reduce_motion", "high_contrast"}:
+            logger.warning("Unknown appearance key: %s", key)
+    theme_value = appearance_data.get("theme", "system")
+    if not isinstance(theme_value, str):
+        raise ValueError("'appearance.theme' must be system, light, or dark")
+    scale_value = appearance_data.get("scale", 1.0)
+    if isinstance(scale_value, bool) or not isinstance(scale_value, (int, float)):
+        raise ValueError("'appearance.scale' must be a number between 0.75 and 2.0")
+    for key in ("reduce_motion", "high_contrast"):
+        if not isinstance(appearance_data.get(key, False), bool):
+            raise ValueError(f"'appearance.{key}' must be true or false")
+    appearance_config = AppearanceConfig(
+        theme=theme_value,
+        scale=float(scale_value),
+        reduce_motion=appearance_data.get("reduce_motion", False),
+        high_contrast=appearance_data.get("high_contrast", False),
+    )
+
     config_kwargs: dict[str, Any] = {
         "roots": roots,
         "include_patterns": include_patterns or [],
         "exclude_patterns": exclude_patterns or [],
+        "min_size_bytes": min_size_bytes,
+        "max_size_bytes": max_size_bytes,
+        "include_path_contains": include_path_contains,
         "follow_symlinks": follow_symlinks,
         "include_hidden": include_hidden,
         "logging": logging_config,
@@ -367,6 +415,7 @@ def _parse_config(data: dict[str, Any]) -> Config:
         "matching": matching_config,
         "keeper": keeper_config,
         "actions": actions_config,
+        "appearance": appearance_config,
     }
     if video_extensions is not None:
         config_kwargs["video_extensions"] = video_extensions
@@ -490,6 +539,12 @@ def save_config(config: Config, path: Path) -> None:
         {"review_min_duration_ratio": None},
     )
     text = _set_top_level_key(text, "exclude_patterns", _toml_str_array(config.exclude_patterns))
+    text = _set_top_level_key(text, "include_patterns", _toml_str_array(config.include_patterns))
+    text = _set_top_level_key(text, "min_size_bytes", str(config.min_size_bytes))
+    text = _set_top_level_key(text, "max_size_bytes", str(config.max_size_bytes))
+    text = _set_top_level_key(
+        text, "include_path_contains", _toml_str(config.include_path_contains)
+    )
     text = _set_top_level_key(
         text, "include_hidden", "true" if config.include_hidden else "false"
     )
@@ -497,6 +552,16 @@ def save_config(config: Config, path: Path) -> None:
         text,
         "actions",
         {"protected_paths": _toml_str_array(config.actions.protected_paths)},
+    )
+    text = _set_table_keys(
+        text,
+        "appearance",
+        {
+            "theme": _toml_str(config.appearance.theme),
+            "scale": repr(config.appearance.scale),
+            "reduce_motion": "true" if config.appearance.reduce_motion else "false",
+            "high_contrast": "true" if config.appearance.high_contrast else "false",
+        },
     )
     text = _set_table_keys(
         text,
@@ -574,6 +639,16 @@ video_extensions = [
 #     "*_trailer.*",
 # ]
 
+# Skip files outside this size range before they are probed. Zero means "no
+# bound": min_size_bytes = 0 keeps every size, max_size_bytes = 0 keeps the
+# largest files. Sizes are in bytes.
+# min_size_bytes = 0
+# max_size_bytes = 0
+
+# Only scan paths containing this text (case-insensitive). Empty scans every
+# path that passes the other filters.
+# include_path_contains = ""
+
 # Whether to follow symbolic links and junctions. Default is false for safety.
 follow_symlinks = false
 
@@ -634,7 +709,7 @@ head_bag_seconds = 90.0           # Seconds decoded from each file's start for t
 head_bag_fps = 1.0                # Samples per second over that window
 head_bag_min_shared = 24          # Shared 16-bit hash bands (4 per frame) before a shift is probed
 signature_max_hamming = 10        # Max bit distance for shared signature frames
-signature_workers = 4             # Concurrent ffmpeg processes for signatures
+signature_workers = 2             # Upper bound; scans also cap by idle CPU
 crop_detect = true                # Remove letterbox/pillarbox bars before hashing frames
 trim_short_coverage_min = 0.8 # >=80% of the shorter video must match
 trim_long_coverage_min = 0.7  # Shared span must cover >=70% of the longer video
@@ -656,4 +731,14 @@ length_penalty_per_percent = 0.5
 # Folders that may be scanned but must never be moved or deleted. Use
 # absolute paths; a whole drive is protected by listing its root.
 protected_paths = []
+
+[appearance]
+# system, light, or dark. Restart Akin after changing this.
+theme = "system"
+# 0.75 to 2.0. Restart Akin after changing this.
+scale = 1.0
+# Stops menu/combo animations. Useful for motion sensitivity.
+reduce_motion = false
+# Uses the strongest available text and border contrast.
+high_contrast = false
 """

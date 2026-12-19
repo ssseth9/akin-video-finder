@@ -169,6 +169,7 @@ class KeyedButton(QPushButton):
         key_side: str = "left",
         role: str = "secondary",
         parent: QWidget | None = None,
+        label_weight: int = 600,
     ) -> None:
         super().__init__(parent)
         self.setAccessibleName(text)
@@ -189,7 +190,7 @@ class KeyedButton(QPushButton):
         row.setSpacing(6)
         keycap = Keycap(key)
         label = QLabel(text)
-        label.setFont(font_px(12, 600))
+        label.setFont(font_px(12, label_weight))
         label.setStyleSheet(f"color:{text_color}")
         self._label = label
         for child in (keycap, label):

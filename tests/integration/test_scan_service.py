@@ -32,6 +32,7 @@ from akin_video_finder.core.models import (
     ProbeResult,
     ProbeStatus,
     ProgressEvent,
+    ScanInterruptedError,
     VideoStreamInfo,
 )
 from akin_video_finder.persistence.repository import DatabaseRepository
@@ -119,6 +120,36 @@ def video_root(tmp_path: Path) -> Path:
 
 class TestScanServiceIntegration:
     """End-to-end scan tests with mocked FFprobe."""
+
+    def test_an_interrupted_probe_is_retried_not_recorded_as_an_error(
+        self, tmp_path: Path, video_root: Path
+    ) -> None:
+        """A pause that killed one ffprobe leaves no error row behind."""
+        db_path = tmp_path / "test.db"
+        config = _make_config(video_root, db_path)
+        state = {"raise": True}
+        lock = threading.Lock()
+
+        def flaky_probe(**kwargs: object) -> ProbeResult:
+            with lock:
+                should_raise = state["raise"]
+                state["raise"] = False
+            if should_raise:
+                raise ScanInterruptedError("paused")
+            return _make_probe_result()
+
+        with DatabaseRepository(db_path) as repo:
+            service = ScanService(config, repo)
+            with patch(
+                "akin_video_finder.application.scan_service.probe_file",
+                side_effect=flaky_probe,
+            ) as mock_probe:
+                result = service.scan()
+
+        assert result["status"] == "completed"
+        assert result["error_files"] == 0
+        assert result["present_files"] == 3
+        assert mock_probe.call_count == 4  # 3 files, one probe interrupted
 
     def test_scan_discovers_and_persists_files(self, tmp_path: Path, video_root: Path) -> None:
         """A full scan persists files and probe metadata."""
@@ -363,6 +394,10 @@ class TestScanServiceIntegration:
             patch(
                 "akin_video_finder.application.scan_service.probe_file",
                 side_effect=tracking_probe,
+            ),
+            patch(
+                "akin_video_finder.application.scan_service.resolve_worker_count",
+                side_effect=lambda count: count,
             ),
         ):
             result = ScanService(config, repo).scan()
@@ -768,8 +803,8 @@ class TestPerceptualMatchIntegration:
             comparisons = repo.get_pair_comparisons(result["scan_id"])
             assert comparisons[0]["classification"] == "POSSIBLE"
 
-    def test_fingerprints_cached_between_scans(self, tmp_path: Path) -> None:
-        """Second scan reuses fingerprints without re-extracting frames."""
+    def test_pair_verdict_cached_between_scans(self, tmp_path: Path) -> None:
+        """Second scan reuses the pair verdict without re-extracting frames."""
         root = tmp_path / "videos"
         root.mkdir()
         (root / "a.mp4").write_bytes(b"a" * 100)
@@ -786,7 +821,7 @@ class TestPerceptualMatchIntegration:
 
             second = self._run_scan(config, repo, durations, frames)
             assert second["files_fingerprinted"] == 0
-            assert second["fingerprint_cache_hits"] == 2
+            assert second["comparison_cache_hits"] == 1
             # No new ffmpeg calls on second scan
             assert self._last_frame_mock.call_count == 0
 

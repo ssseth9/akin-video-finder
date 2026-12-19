@@ -16,12 +16,13 @@ never treated as mathematical proof of identity; classes stay
 distinguishable from EXACT.
 """
 
+import hashlib
 import json
 import logging
 import re
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ from akin_video_finder.core.models import (
     CancellationToken,
     ProbeStatus,
     ProgressEvent,
+    ScanInterruptedError,
 )
 from akin_video_finder.metadata.audio import (
     AUDIO_ALGORITHM_VERSION,
@@ -60,6 +62,30 @@ MATCH_ALGORITHM_VERSION = "timeline-offset-v12"
 # Version of the head-window hash cache. Bumped whenever the sampling or the
 # hashing changes, so a stale bag is recomputed instead of trusted.
 HEAD_BAG_ALGORITHM_VERSION = "headbag-v1"
+
+# Matching settings that only change how the work is scheduled, not the
+# verdict. They must not invalidate a cached pair judgement.
+_PAIR_CACHE_IGNORED_SETTINGS = frozenset(
+    {"ffmpeg_path", "frame_timeout_seconds", "signature_workers"}
+)
+
+
+def pair_cache_fingerprint(config: MatchingConfig) -> str:
+    """Fingerprint the matching settings that decide a pair's verdict.
+
+    Performance-only knobs (tool path, timeouts, worker count) are excluded:
+    changing them must not throw away correct verdicts. Everything that
+    changes pixels, gates, classes, or sampled moments is included.
+    """
+    payload = tuple(
+        sorted(
+            (key, value)
+            for key, value in asdict(config).items()
+            if key not in _PAIR_CACHE_IGNORED_SETTINGS
+        )
+    )
+    digest = hashlib.sha256(repr(payload).encode()).hexdigest()[:24]
+    return f"{MATCH_ALGORITHM_VERSION}:{digest}"
 
 
 # Match classes (PRODUCT_SPEC section 4)
@@ -494,6 +520,9 @@ class PerceptualMatchResult:
     files_head_bagged: int = 0
     head_bag_cache_hits: int = 0
     comparisons: int = 0
+    # Ordinary pair verdicts reused from a previous scan. Offset-probe hits
+    # are never counted here: they are re-tested every scan by design.
+    comparison_cache_hits: int = 0
     # Pairs the duration gate removed before anything was computed for them:
     # their shorter copy is under ``matching.min_duration_ratio`` of the
     # longer one, so they cannot be duplicates of each other. Counted after
@@ -541,6 +570,7 @@ class PerceptualMatchService:
         self._dismissed: set[tuple[str, str]] = set()
         self._key_by_id: dict[int, str] = {}
         self._audio: dict[int, bytes] = {}
+        self._pair_cache_fingerprint = pair_cache_fingerprint(config)
         # Crop is applied before the frame grid, so enabling it changes the
         # pixels a cached signature or fingerprint was built from.
         crop_suffix = f"-c{CROP_ALGORITHM_VERSION}" if config.crop_detect else ""
@@ -599,7 +629,12 @@ class PerceptualMatchService:
         if self.progress_callback:
             self.progress_callback(event)
 
-    def _detect_crop(self, file_row: dict[str, Any], duration: float) -> str | None:
+    def _detect_crop(
+        self,
+        file_row: dict[str, Any],
+        duration: float,
+        cancellation_token: CancellationToken | None = None,
+    ) -> str | None:
         """Resolve the letterbox crop box for a file, if enabled.
 
         Cached per file id — signature and fingerprint passes would
@@ -620,6 +655,7 @@ class PerceptualMatchService:
                 timeout_seconds=max(self.config.frame_timeout_seconds, 90),
                 frame_width=width or None,
                 frame_height=height or None,
+                cancellation_token=cancellation_token,
             )
         return self._crop_cache[file_id]
 
@@ -670,9 +706,11 @@ class PerceptualMatchService:
         # frames hashed once, then cached by file identity). Byte-identical
         # files share content, so only one member per exact group is signed.
         signatures = self._ensure_signatures(files, result, exact_group_of, cancellation_token)
-        if cancellation_token and cancellation_token.is_cancelled():
-            self.repository.commit()
-            return result
+        if cancellation_token:
+            cancellation_token.wait_if_paused()
+            if cancellation_token.is_cancelled():
+                self.repository.commit()
+                return result
 
         # Dense head-window hashes. The only candidate signal that survives a
         # prepended advert, and cached by file identity, so only the first
@@ -701,23 +739,55 @@ class PerceptualMatchService:
             (short_file, long_file, False)
             for short_file, long_file, _ in self._offset_hits
         ]
-        if not pairs and not offset_pairs:
+
+        # Ordinary pairs whose files and matching settings have not changed
+        # can be reported from the stored verdict. Offset hits are excluded:
+        # they are re-tested every scan (see context/offset-probe.md).
+        cached_pairs: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+        live_pairs: list[tuple[dict[str, Any], dict[str, Any], bool]] = []
+        get_verdict = getattr(self.repository, "get_pair_verdict", None)
+        if get_verdict is None:
+            live_pairs = list(pairs)
+        else:
+            for file_a, file_b, is_trim in pairs:
+                verdict = get_verdict(
+                    file_a["id"],
+                    file_b["id"],
+                    MATCH_ALGORITHM_VERSION,
+                    self._pair_cache_fingerprint,
+                    is_trim,
+                    int(file_a.get("size") or 0),
+                    int(file_a.get("mtime_ns") or 0),
+                    int(file_b.get("size") or 0),
+                    int(file_b.get("mtime_ns") or 0),
+                )
+                if verdict is None:
+                    live_pairs.append((file_a, file_b, is_trim))
+                else:
+                    cached_pairs.append((file_a, file_b, verdict))
+        result.comparison_cache_hits = len(cached_pairs)
+
+        if not live_pairs and not cached_pairs and not offset_pairs:
             self.repository.commit()
             return result
 
-        # Fingerprint only candidate files
+        # Fingerprint only pairs this scan must actually decode
         fingerprints = {}
-        if pairs:
-            fingerprints = self._ensure_fingerprints(files, pairs, result, cancellation_token)
+        if live_pairs:
+            fingerprints = self._ensure_fingerprints(
+                files, live_pairs, result, cancellation_token
+            )
             if cancellation_token and cancellation_token.is_cancelled():
                 self.repository.commit()
                 return result
 
-        # Audio signatures for candidate and offset-hit files — the
-        # VERY_LIKELY divergence gate. Same cost class as fingerprints
-        # (short PCM windows), cached per file like other extractions
+        # Audio signatures for pairs being compared and for offset hits —
+        # the VERY_LIKELY divergence gate. Reused pairs keep the audio
+        # distance that was part of their stored verdict.
         if self.config.audio_enabled:
-            self._audio = self._ensure_audio(pairs + offset_pairs, result, cancellation_token)
+            self._audio = self._ensure_audio(
+                live_pairs + offset_pairs, result, cancellation_token
+            )
             if cancellation_token and cancellation_token.is_cancelled():
                 self.repository.commit()
                 return result
@@ -729,12 +799,17 @@ class PerceptualMatchService:
         for file_short, file_long, probe in self._offset_hits:
             self._record_offset_hit(scan_id, file_short, file_long, probe, result)
 
-        if not pairs:
+        for file_a, file_b, verdict in cached_pairs:
+            self._record_cached_pair(scan_id, file_a, file_b, verdict, result)
+
+        if not live_pairs:
             self.repository.commit()
             return result
 
         # Compare each candidate pair on the corresponding timeline
-        for i, (file_a, file_b, is_trim) in enumerate(pairs):
+        for i, (file_a, file_b, is_trim) in enumerate(live_pairs):
+            if cancellation_token:
+                cancellation_token.wait_if_paused()
             if cancellation_token and cancellation_token.is_cancelled():
                 break
 
@@ -742,10 +817,10 @@ class PerceptualMatchService:
                 ProgressEvent(
                     phase="comparing",
                     completed_count=i + 1,
-                    total_count=len(pairs),
+                    total_count=len(live_pairs),
                     current_path=file_a["original_path"],
                     peer_path=file_b["original_path"],
-                    message=f"Comparing {i + 1}/{len(pairs)}",
+                    message=f"Comparing {i + 1}/{len(live_pairs)}",
                 )
             )
             self._compare_pair(scan_id, file_a, file_b, is_trim, fingerprints, result)
@@ -847,7 +922,10 @@ class PerceptualMatchService:
         done = len(signatures)
         workers = max(1, self.config.signature_workers)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(self._extract_signature, f): f for f in pending}
+            futures = {
+                pool.submit(self._extract_signature, f, cancellation_token): f
+                for f in pending
+            }
             for future in as_completed(futures):
                 if cancellation_token and cancellation_token.is_cancelled():
                     for pending_future in futures:
@@ -865,6 +943,8 @@ class PerceptualMatchService:
                     )
                 )
                 sig, error_msg = future.result()
+                if error_msg == "cancelled":
+                    continue
                 if error_msg:
                     logger.error(error_msg)
                     result.errors.append(error_msg)
@@ -889,7 +969,9 @@ class PerceptualMatchService:
         return signatures
 
     def _extract_signature(
-        self, file_row: dict[str, Any]
+        self,
+        file_row: dict[str, Any],
+        cancellation_token: CancellationToken | None = None,
     ) -> tuple[SignatureData | None, str | None]:
         """Extract sparse frames and compute a content signature.
 
@@ -898,16 +980,25 @@ class PerceptualMatchService:
         """
         duration = file_row["_duration"]
         timestamps = signature_timestamps(duration, self.config.signature_frames)
-        crop = self._detect_crop(file_row, duration)
-
-        frames_out = extract_gray_frames(
-            Path(file_row["original_path"]),
-            timestamps,
-            ffmpeg_path=self.config.ffmpeg_path,
-            width=self.config.frame_width,
-            height=self.config.frame_height,
-            crop=crop,
-        )
+        while True:
+            if cancellation_token:
+                cancellation_token.wait_if_paused()
+                if cancellation_token.is_cancelled():
+                    return None, "cancelled"
+            try:
+                crop = self._detect_crop(file_row, duration, cancellation_token)
+                frames_out = extract_gray_frames(
+                    Path(file_row["original_path"]),
+                    timestamps,
+                    ffmpeg_path=self.config.ffmpeg_path,
+                    width=self.config.frame_width,
+                    height=self.config.frame_height,
+                    crop=crop,
+                    cancellation_token=cancellation_token,
+                )
+                break
+            except ScanInterruptedError:
+                continue
         kept_frames: list[bytes] = []
         kept_timestamps: list[float] = []
         kept_hashes: list[int] = []
@@ -1042,8 +1133,10 @@ class PerceptualMatchService:
         n_loose = len(candidate_ids)
         for i, (id_a, id_b) in enumerate(candidate_ids):
             if i % 4096 == 0:
-                if cancellation_token and cancellation_token.is_cancelled():
-                    return []
+                if cancellation_token:
+                    cancellation_token.wait_if_paused()
+                    if cancellation_token.is_cancelled():
+                        return []
                 self._emit_progress(
                     ProgressEvent(
                         phase="blocking",
@@ -1073,8 +1166,10 @@ class PerceptualMatchService:
         n_verified = len(hash_verified)
         for i, (id_a, id_b) in enumerate(hash_verified):
             if i % 512 == 0:
-                if cancellation_token and cancellation_token.is_cancelled():
-                    return []
+                if cancellation_token:
+                    cancellation_token.wait_if_paused()
+                    if cancellation_token.is_cancelled():
+                        return []
                 self._emit_progress(
                     ProgressEvent(
                         phase="verifying",
@@ -1186,7 +1281,10 @@ class PerceptualMatchService:
         total = len(pending)
         workers = max(1, self.config.signature_workers)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(self._extract_head_bag, f): f for f in pending}
+            futures = {
+                pool.submit(self._extract_head_bag, f, cancellation_token): f
+                for f in pending
+            }
             for done, future in enumerate(as_completed(futures), start=1):
                 if cancellation_token and cancellation_token.is_cancelled():
                     for pending_future in futures:
@@ -1194,6 +1292,8 @@ class PerceptualMatchService:
                     break
                 file_row = futures[future]
                 hashes, error = future.result()
+                if error == "cancelled":
+                    continue
                 if error is not None:
                     result.errors.append(error)
                     continue
@@ -1218,22 +1318,36 @@ class PerceptualMatchService:
                 )
         return bags
 
-    def _extract_head_bag(self, file_row: dict[str, Any]) -> tuple[tuple[int, ...], str | None]:
+    def _extract_head_bag(
+        self,
+        file_row: dict[str, Any],
+        cancellation_token: CancellationToken | None = None,
+    ) -> tuple[tuple[int, ...], str | None]:
         """Hash a file's opening minutes, one sample per second.
 
         Runs on a worker thread; performs no repository writes.
         """
         window = min(self.config.head_bag_seconds, max(1.0, float(file_row["_duration"])))
-        frames = extract_gray_window(
-            Path(file_row["original_path"]),
-            start_seconds=0.0,
-            window_seconds=window,
-            fps=self.config.head_bag_fps,
-            width=self.config.frame_width,
-            height=self.config.frame_height,
-            ffmpeg_path=self.config.ffmpeg_path,
-            timeout_seconds=self.config.frame_timeout_seconds,
-        )
+        while True:
+            if cancellation_token:
+                cancellation_token.wait_if_paused()
+                if cancellation_token.is_cancelled():
+                    return None, "cancelled"
+            try:
+                frames = extract_gray_window(
+                    Path(file_row["original_path"]),
+                    start_seconds=0.0,
+                    window_seconds=window,
+                    fps=self.config.head_bag_fps,
+                    width=self.config.frame_width,
+                    height=self.config.frame_height,
+                    ffmpeg_path=self.config.ffmpeg_path,
+                    timeout_seconds=self.config.frame_timeout_seconds,
+                    cancellation_token=cancellation_token,
+                )
+                break
+            except ScanInterruptedError:
+                continue
         # Black or uniform frames are dropped: every file has them, and one
         # shared dark frame must not stand in for shared content
         hashes = tuple(
@@ -1456,8 +1570,10 @@ class PerceptualMatchService:
         probe_pairs: list[tuple[int, int]] = list(recheck)
         probe_pairs += [(id_a, id_b) for _strength, _gap, id_a, id_b in head_candidates]
         for index, (id_a, id_b) in enumerate(probe_pairs):
-            if cancellation_token and cancellation_token.is_cancelled():
-                return
+            if cancellation_token:
+                cancellation_token.wait_if_paused()
+                if cancellation_token.is_cancelled():
+                    return
             file_a, file_b = by_id[id_a], by_id[id_b]
             if file_a["_duration"] >= file_b["_duration"]:
                 file_long, file_short = file_a, file_b
@@ -1480,10 +1596,19 @@ class PerceptualMatchService:
                     message=f"Offset check {index + 1:,}/{len(probe_pairs):,}",
                 )
             )
+            while True:
+                try:
+                    probe, decided, evidence = self._probe_timeline_offset_with_verdict(
+                        file_long, file_short, cancellation_token
+                    )
+                    break
+                except ScanInterruptedError:
+                    if cancellation_token is None:
+                        raise
+                    cancellation_token.wait_if_paused()
+                    if cancellation_token.is_cancelled():
+                        return
             result.offset_probes += 1
-            probe, decided, evidence = self._probe_timeline_offset_with_verdict(
-                file_long, file_short
-            )
             if probe is not None:
                 result.offset_probe_hits += 1
                 self._offset_hits.append((file_short, file_long, probe))
@@ -1616,7 +1741,10 @@ class PerceptualMatchService:
         return probe
 
     def _probe_timeline_offset_with_verdict(
-        self, file_long: dict[str, Any], file_short: dict[str, Any]
+        self,
+        file_long: dict[str, Any],
+        file_short: dict[str, Any],
+        cancellation_token: CancellationToken | None = None,
     ) -> tuple[OffsetProbeResult | None, bool, dict[str, Any] | None]:
         """Confirm a shift, and say whether "no shift" is a fact or a failure.
 
@@ -1639,8 +1767,8 @@ class PerceptualMatchService:
         lined up. Storing them lets a later strictness change re-judge the
         pair without decoding either file again.
         """
-        lead_long = self._lead_frames(file_long)
-        lead_short = self._lead_frames(file_short)
+        lead_long = self._lead_frames(file_long, cancellation_token)
+        lead_short = self._lead_frames(file_short, cancellation_token)
         if len(lead_long) < _OFFSET_MIN_LEAD_MATCHES or len(lead_short) < _OFFSET_MIN_LEAD_MATCHES:
             return None, False, None
         measured = self._measure_lead_offset(lead_long, lead_short)
@@ -1666,6 +1794,7 @@ class PerceptualMatchService:
             ffmpeg_path=self.config.ffmpeg_path,
             width=_OFFSET_PROBE_SIZE,
             height=_OFFSET_PROBE_SIZE,
+            cancellation_token=cancellation_token,
         )
         frames_long = extract_gray_frames(
             Path(file_long["original_path"]),
@@ -1673,6 +1802,7 @@ class PerceptualMatchService:
             ffmpeg_path=self.config.ffmpeg_path,
             width=_OFFSET_PROBE_SIZE,
             height=_OFFSET_PROBE_SIZE,
+            cancellation_token=cancellation_token,
         )
         correlations: list[float] = []
         distances: list[float] = []
@@ -1738,7 +1868,11 @@ class PerceptualMatchService:
             None,
         )
 
-    def _lead_frames(self, file_row: dict[str, Any]) -> list[bytes]:
+    def _lead_frames(
+        self,
+        file_row: dict[str, Any],
+        cancellation_token: CancellationToken | None = None,
+    ) -> list[bytes]:
         """The file's head window at 1fps, decoded once per scan.
 
         Cached by file id: one file takes part in many candidate pairs, and
@@ -1756,6 +1890,7 @@ class PerceptualMatchService:
                 height=_OFFSET_PROBE_SIZE,
                 ffmpeg_path=self.config.ffmpeg_path,
                 timeout_seconds=max(self.config.frame_timeout_seconds, 120),
+                cancellation_token=cancellation_token,
             )
             self._lead_cache[file_id] = cached
         return cached
@@ -1825,7 +1960,10 @@ class PerceptualMatchService:
         done = len(fingerprints)
         workers = max(1, self.config.signature_workers)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(self._extract_fingerprint, f): f for f in pending}
+            futures = {
+                pool.submit(self._extract_fingerprint, f, cancellation_token): f
+                for f in pending
+            }
             for future in as_completed(futures):
                 if cancellation_token and cancellation_token.is_cancelled():
                     for pending_future in futures:
@@ -1843,6 +1981,8 @@ class PerceptualMatchService:
                     )
                 )
                 fp, error_msg = future.result()
+                if error_msg == "cancelled":
+                    continue
                 if error_msg:
                     logger.error(error_msg)
                     result.errors.append(error_msg)
@@ -1904,7 +2044,10 @@ class PerceptualMatchService:
         done = len(sigs)
         workers = max(1, self.config.signature_workers)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(self._extract_audio, f): f for f in pending}
+            futures = {
+                pool.submit(self._extract_audio, f, cancellation_token): f
+                for f in pending
+            }
             for future in as_completed(futures):
                 if cancellation_token and cancellation_token.is_cancelled():
                     for pending_future in futures:
@@ -1922,6 +2065,8 @@ class PerceptualMatchService:
                     )
                 )
                 sig, n_windows, error_msg = future.result()
+                if error_msg == "cancelled":
+                    continue
                 if error_msg:
                     logger.error(error_msg)
                     result.errors.append(error_msg)
@@ -1942,20 +2087,33 @@ class PerceptualMatchService:
 
         return sigs
 
-    def _extract_audio(self, file_row: dict[str, Any]) -> tuple[bytes | None, int, str | None]:
+    def _extract_audio(
+        self,
+        file_row: dict[str, Any],
+        cancellation_token: CancellationToken | None = None,
+    ) -> tuple[bytes | None, int, str | None]:
         """Extract the audio signature for one file (worker thread)."""
-        return extract_audio_signature(
-            Path(file_row["original_path"]),
-            file_row["_duration"],
-            ffmpeg_path=self.config.ffmpeg_path,
-            # A 2s PCM window decode is cheap — don't pay the full frame
-            # timeout per window on a dead file (8 x 30s stalls seen)
-            timeout_seconds=min(self.config.frame_timeout_seconds, 12),
-            windows=self.config.audio_windows,
-            window_seconds=self.config.audio_window_seconds,
-            sample_rate=self.config.audio_sample_rate,
-            bands=self.config.audio_bands,
-        )
+        while True:
+            if cancellation_token:
+                cancellation_token.wait_if_paused()
+                if cancellation_token.is_cancelled():
+                    return None, 0, "cancelled"
+            try:
+                return extract_audio_signature(
+                    Path(file_row["original_path"]),
+                    file_row["_duration"],
+                    ffmpeg_path=self.config.ffmpeg_path,
+                    # A 2s PCM window decode is cheap — don't pay the full frame
+                    # timeout per window on a dead file (8 x 30s stalls seen)
+                    timeout_seconds=min(self.config.frame_timeout_seconds, 12),
+                    windows=self.config.audio_windows,
+                    window_seconds=self.config.audio_window_seconds,
+                    sample_rate=self.config.audio_sample_rate,
+                    bands=self.config.audio_bands,
+                    cancellation_token=cancellation_token,
+                )
+            except ScanInterruptedError:
+                continue
 
     def _cached_fingerprint_usable(self, cached: dict[str, Any], file_row: dict[str, Any]) -> bool:
         """Whether a cached fingerprint can still stand for the whole file.
@@ -2016,7 +2174,9 @@ class PerceptualMatchService:
         return min(1.0, (fp.timestamps[-1] - fp.timestamps[0]) / expected)
 
     def _extract_fingerprint(
-        self, file_row: dict[str, Any]
+        self,
+        file_row: dict[str, Any],
+        cancellation_token: CancellationToken | None = None,
     ) -> tuple[FingerprintData | None, str | None]:
         """Extract dense frames for one file.
 
@@ -2030,24 +2190,40 @@ class PerceptualMatchService:
             self.config.max_frames,
             self.config.target_frame_interval_seconds,
         )
-        crop = self._detect_crop(file_row, duration)
+        while True:
+            if cancellation_token:
+                cancellation_token.wait_if_paused()
+                if cancellation_token.is_cancelled():
+                    return None, "cancelled"
+            try:
+                crop = self._detect_crop(file_row, duration, cancellation_token)
+                frames_out = extract_gray_frames(
+                    Path(file_row["original_path"]),
+                    timestamps,
+                    ffmpeg_path=self.config.ffmpeg_path,
+                    width=self.config.frame_width,
+                    height=self.config.frame_height,
+                    crop=crop,
+                    cancellation_token=cancellation_token,
+                )
+                kept_frames, kept_timestamps = _usable_frames(timestamps, frames_out)
 
-        frames_out = extract_gray_frames(
-            Path(file_row["original_path"]),
-            timestamps,
-            ffmpeg_path=self.config.ffmpeg_path,
-            width=self.config.frame_width,
-            height=self.config.frame_height,
-            crop=crop,
-        )
-        kept_frames, kept_timestamps = _usable_frames(timestamps, frames_out)
-
-        # A tail that failed to decode is retried once: everything before it
-        # decoded, so the failure was the machine (a drive waking up, a child
-        # killed by the memory guard), not the file.
-        if not _fingerprint_is_complete(timestamps, frames_out, kept_timestamps):
-            self._retry_failed_tail(file_row, timestamps, frames_out, kept_timestamps, crop)
-            kept_frames, kept_timestamps = _usable_frames(timestamps, frames_out)
+                # A tail that failed to decode is retried once: everything before it
+                # decoded, so the failure was the machine (a drive waking up, a child
+                # killed by the memory guard), not the file.
+                if not _fingerprint_is_complete(timestamps, frames_out, kept_timestamps):
+                    self._retry_failed_tail(
+                        file_row,
+                        timestamps,
+                        frames_out,
+                        kept_timestamps,
+                        crop,
+                        cancellation_token,
+                    )
+                    kept_frames, kept_timestamps = _usable_frames(timestamps, frames_out)
+                break
+            except ScanInterruptedError:
+                continue
 
         # Require at least half of the intended samples to succeed
         if len(kept_frames) < max(2, len(timestamps) // 2):
@@ -2087,6 +2263,7 @@ class PerceptualMatchService:
         frames_out: list[bytes | None],
         kept_timestamps: list[float],
         crop: str | None,
+        cancellation_token: CancellationToken | None = None,
     ) -> None:
         """Re-decode the samples after the last kept frame, once.
 
@@ -2110,6 +2287,7 @@ class PerceptualMatchService:
                 width=self.config.frame_width,
                 height=self.config.frame_height,
                 crop=crop,
+                cancellation_token=cancellation_token,
             )
             if all(frame is None for frame in retried):
                 return
@@ -2205,6 +2383,75 @@ class PerceptualMatchService:
             frames_compared=probe.checked,
             duration_difference=duration_difference,
             evidence=evidence,
+        )
+
+    def _record_cached_pair(
+        self,
+        scan_id: int,
+        file_a: dict[str, Any],
+        file_b: dict[str, Any],
+        verdict: dict[str, Any],
+        result: PerceptualMatchResult,
+    ) -> None:
+        """Report a stored verdict as this scan's pair comparison."""
+        classification = str(verdict["classification"])
+        self.repository.create_pair_comparison(
+            scan_id=scan_id,
+            file_a_id=file_a["id"],
+            file_b_id=file_b["id"],
+            algorithm_version=MATCH_ALGORITHM_VERSION,
+            classification=classification,
+            match_fraction=float(verdict["match_fraction"]),
+            mean_frame_distance=float(verdict["mean_frame_distance"]),
+            frames_compared=int(verdict["frames_compared"]),
+            duration_difference=verdict["duration_difference"],
+            evidence=verdict["evidence"],
+        )
+        if classification == CLASS_VERY_LIKELY:
+            result.very_likely += 1
+        elif classification == CLASS_POSSIBLE:
+            result.possible += 1
+        elif classification == CLASS_REJECTED:
+            result.rejected += 1
+
+    def _store_pair_verdict(
+        self,
+        file_a: dict[str, Any],
+        file_b: dict[str, Any],
+        is_trim: bool,
+        classification: str,
+        match_fraction: float,
+        mean_frame_distance: float,
+        frames_compared: int,
+        duration_difference: float | None,
+        evidence: str | None,
+    ) -> None:
+        """Store a reusable verdict for a pair this scan actually compared.
+
+        Errors are not cached: a transient decode failure must be retried,
+        not remembered as a property of the pair.
+        """
+        if classification == CLASS_ERROR:
+            return
+        upsert = getattr(self.repository, "upsert_pair_verdict", None)
+        if upsert is None:
+            return
+        upsert(
+            file_a["id"],
+            file_b["id"],
+            MATCH_ALGORITHM_VERSION,
+            self._pair_cache_fingerprint,
+            is_trim,
+            classification,
+            match_fraction,
+            mean_frame_distance,
+            frames_compared,
+            duration_difference,
+            evidence,
+            int(file_a.get("size") or 0),
+            int(file_a.get("mtime_ns") or 0),
+            int(file_b.get("size") or 0),
+            int(file_b.get("mtime_ns") or 0),
         )
 
     def _compare_pair(
@@ -2354,6 +2601,17 @@ class PerceptualMatchService:
             frames_compared=compared,
             duration_difference=duration_diff,
             evidence=evidence,
+        )
+        self._store_pair_verdict(
+            file_a,
+            file_b,
+            False,
+            classification,
+            match_fraction,
+            mean_distance,
+            compared,
+            duration_diff,
+            evidence,
         )
 
     def _compare_trimmed(
@@ -2587,6 +2845,17 @@ class PerceptualMatchService:
             frames_compared=n_s,
             duration_difference=duration_diff,
             evidence=evidence,
+        )
+        self._store_pair_verdict(
+            file_a,
+            file_b,
+            True,
+            classification,
+            matched_share,
+            mean_distance,
+            n_s,
+            duration_diff,
+            evidence,
         )
 
 

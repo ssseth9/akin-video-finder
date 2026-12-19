@@ -450,6 +450,90 @@ def _key_paths(data: dict[str, Any], prefix: str = "") -> set[str]:
     return paths
 
 
+def test_scan_filters_round_trip(tmp_path: Path) -> None:
+    """Size and path filters survive a save and reload."""
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        r"""
+min_size_bytes = 1048576
+max_size_bytes = 104857600
+include_path_contains = "Movies"
+
+[[roots]]
+path = "D:/Videos"
+""",
+        encoding="utf-8",
+    )
+    config = load_config(config_file)
+    assert config.min_size_bytes == 1048576
+    assert config.max_size_bytes == 104857600
+    assert config.include_path_contains == "Movies"
+
+    save_config(config, config_file)
+    reloaded = load_config(config_file)
+    assert reloaded.min_size_bytes == 1048576
+    assert reloaded.max_size_bytes == 104857600
+    assert reloaded.include_path_contains == "Movies"
+
+
+def test_max_size_below_min_is_rejected(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        r"""
+min_size_bytes = 200
+max_size_bytes = 100
+
+[[roots]]
+path = "D:/Videos"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigValidationError, match="max_size_bytes"):
+        load_config(config_file)
+
+
+def test_appearance_round_trip(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        r"""
+[[roots]]
+path = "D:/Videos"
+
+[appearance]
+theme = "dark"
+scale = 1.25
+reduce_motion = true
+high_contrast = true
+""",
+        encoding="utf-8",
+    )
+    config = load_config(config_file)
+    assert config.appearance.theme == "dark"
+    assert config.appearance.scale == 1.25
+    assert config.appearance.reduce_motion is True
+    assert config.appearance.high_contrast is True
+
+    save_config(config, config_file)
+    reloaded = load_config(config_file)
+    assert reloaded.appearance == config.appearance
+
+
+def test_unknown_appearance_theme_is_rejected(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        r"""
+[[roots]]
+path = "D:/Videos"
+
+[appearance]
+theme = "sepia"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigValidationError, match="appearance.theme"):
+        load_config(config_file)
+
+
 def test_repo_example_config_documents_every_template_key() -> None:
     """README promises config.example.toml lists every setting.
 

@@ -210,3 +210,34 @@ class TestFileScanner:
             assert [Path(item.original_path).name for item in found] == ["inside.mp4"]
         finally:
             ctypes.windll.kernel32.SetFileAttributesW(str(hidden_dir), 0x80)
+
+    def test_size_filters_skip_before_probing(self, tmp_path: Path) -> None:
+        small = tmp_path / "small.mp4"
+        medium = tmp_path / "medium.mp4"
+        large = tmp_path / "large.mp4"
+        small.write_bytes(b"x" * 5)
+        medium.write_bytes(b"x" * 15)
+        large.write_bytes(b"x" * 40)
+
+        scanner = FileScanner(
+            video_extensions=[".mp4"],
+            min_size_bytes=10,
+            max_size_bytes=20,
+        )
+
+        assert not scanner.should_include_file(small)
+        assert scanner.should_include_file(medium)
+        assert not scanner.should_include_file(large)
+
+    def test_include_path_contains_is_case_insensitive(self, tmp_path: Path) -> None:
+        wanted = tmp_path / "Keep" / "movie.mp4"
+        other = tmp_path / "Other" / "movie.mp4"
+        wanted.parent.mkdir()
+        other.parent.mkdir()
+        wanted.write_bytes(b"x")
+        other.write_bytes(b"x")
+
+        scanner = FileScanner(video_extensions=[".mp4"], include_path_contains="keep")
+
+        assert scanner.should_include_file(wanted)
+        assert not scanner.should_include_file(other)

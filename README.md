@@ -19,17 +19,17 @@ Akin Video Finder compares content, not just filenames. It detects exact copies 
   </tr>
   <tr>
     <td width="50%"><img src="docs/screenshots/scan-log.png" alt="Scan log from a completed run"></td>
-    <td width="50%"><img src="docs/screenshots/tools.png" alt="Tools tab with reports, ignored pairs, and cleanup"></td>
+    <td width="50%"><img src="docs/screenshots/tools.png" alt="Tools tab with reports, hidden matches, and cleanup"></td>
   </tr>
 </table>
 
 ## Highlights
 
 - **Exact + perceptual matching** - Identical videos and re-encoded / resized / slightly trimmed versions
-- **Side-by-side review** - Frame grids, resolution, bitrate, codec, duration, and size for every pair
+- **Side-by-side review** - Frame grids, resolution, frame rate, bitrate, codec, duration, and size for every pair
 - **Smart recommendations** - Marks the better-quality or longer copy as ★ Recommended and explains why
-- **Fast keyboard-driven review** - Full-window compare mode with arrow keys, `1`/`2` to keep, `I` to ignore, `Esc` to close
-- **Persistent ignores** - Ignored pairs stay ignored in later scans, including copies under other paths. Keep/remove choices stay saved until you run a new scan
+- **Fast keyboard-driven review** - Full-window compare mode with arrow keys, `1`/`2` to hide as kept duplicates or a false positive, `F`/`R` to mark the left/right copy, `M` for Marked files, `C` to undo the last action, `Esc` to close
+- **Persistent hides** - Hidden matches stay hidden in later scans, including copies under other paths. Keep duplicates and false positives are recorded separately. Keep/remove choices stay saved until you run a new scan
 - **Safe by design** - Scan and review never touch your videos. Moves/deletes only happen after explicit confirmation. Deletes go to Recycle Bin (or a same-drive quarantine folder when needed)
 - **Fully offline** - No account, no telemetry, runs entirely on your machine
 
@@ -96,9 +96,10 @@ Every match is shown as a pair (exact and similar together). Labels are **Exact 
 
 - Sort by best match or by size
 - Hide already-reviewed pairs
-- **Keep** / **Mark for removal** (click again to clear)
-- **Ignore pair** (or **Ignore all shown…**)
-- **Compare pairs** - full-window view with keyboard shortcuts (`1`/`2` keep, `C` clear, `I` ignore, arrows, `Esc`)
+- **Mark for removal** (click again to clear)
+- **Keep duplicates** / **False positive** - hide the pair from this and every future scan, with the reason recorded
+- **Hide all matching…** in the **⋯** menu hides every pair the current filters show
+- **Compare pairs** - full-window view with keyboard shortcuts (`1` keep duplicates, `2` false positive, `F`/`R` mark the left/right copy, `C` undo last, `M` marked files, arrows, `Esc`)
 - Recoverable space estimate and **Marked files** button in the toolbar
 
 ## Removing videos
@@ -114,7 +115,7 @@ Videos that fail safety checks are listed separately with reasons. Protected fol
 ## Tools tab
 
 - **Export report** - JSON or CSV
-- **Ignored pairs** - review and restore ignored matches
+- **Hidden matches** - review and restore hidden matches, with the reason each one was hidden
 - **Protected folders** - folders that actions must never touch
 - **Clean up records** - remove database entries for videos removed outside the app. It skips drives that are not available and does not touch your videos
 
@@ -142,7 +143,7 @@ Available with a source install (the installer ships GUI only):
 | `akin-video-finder gui` | Launch the GUI |
 | `akin-video-finder merge-db` | Merge another database (backups by default) |
 
-Review, move and delete actions, ignored pairs, and protected folders are GUI-only.
+Review, move and delete actions, hidden matches, and protected folders are GUI-only.
 
 ```powershell
 akin-video-finder doctor --config config.toml
@@ -170,8 +171,8 @@ Close the app before hand-editing `config.toml`.
 - Audio-only duplicates are not detected
 - Short middle overlaps, mirrored, or heavily cropped videos may be missed
 - Very short overlapping segments can be missed
-- Related but non-duplicate clips (same series, consecutive shots) can appear - just ignore them
-- The app does not learn from ignored pairs (use **Ignore all shown…** for groups)
+- Related but non-duplicate clips (same series, consecutive shots) can appear - just mark them as a false positive
+- The app does not learn from hidden matches (use **Hide all matching…** for groups)
 - First scan is deliberately thorough and therefore slower
 
 ## Troubleshooting
@@ -180,7 +181,7 @@ Close the app before hand-editing `config.toml`.
 - **Unreadable video** → check **Scan log**; exclude persistently failing videos
 - **SmartScreen warning** → confirm the download came from this repo’s Releases, then **More info → Run anyway**
 - **Scan appears stuck** → large videos take time; open **Scan log** and use **Stop** if needed. `Ctrl+C` does not stop the scan in the app
-- **Empty Results** → turn off **Hide reviewed**, check **Ignored pairs**, or re-scan if settings changed
+- **Empty Results** → turn off **Hide reviewed**, check **Hidden matches**, or re-scan if settings changed
 - **Action skipped a video** → check **Protected folders**. The action dialog also shows the reason
 
 ## Privacy

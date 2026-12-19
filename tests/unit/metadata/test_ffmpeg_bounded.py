@@ -10,9 +10,12 @@ the OS's job; what belongs here is one child's own runaway growth.
 """
 
 import sys
+import threading
+import time
 
 import pytest
 
+from akin_video_finder.core.models import CancellationToken, ScanInterruptedError
 from akin_video_finder.metadata import frames
 
 
@@ -87,6 +90,31 @@ def test_a_child_over_the_ceiling_is_killed_and_called_heavy(monkeypatch, tmp_pa
     )
     assert result.returncode != 0
     assert frames.ffmpeg_pathological(str(victim)) is True
+
+
+def test_pause_kills_the_child_and_raises_interrupted():
+    """A pause does not wait for a long decode to end on its own."""
+    token = CancellationToken()
+    interrupted = threading.Event()
+
+    def work() -> None:
+        try:
+            frames.run_ffmpeg_bounded(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                60,
+                cancellation_token=token,
+            )
+        except ScanInterruptedError:
+            interrupted.set()
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    time.sleep(0.3)
+    token.pause()
+
+    assert interrupted.wait(10.0)
+    thread.join(10.0)
+    assert not thread.is_alive()
 
 
 def test_a_child_under_the_ceiling_is_left_alone(monkeypatch):

@@ -1,8 +1,10 @@
-"""The Tools page reads as four parallel actions.
+"""The Tools page reads as parallel actions in a grid.
 
 The buttons used to be as wide as their labels and pinned to the top of their
 cards: "Export report…" was the widest, "Clean up records…" the narrowest, and
-the row of mixed widths read as a hierarchy the page does not have.
+the row of mixed widths read as a hierarchy the page does not have. The six
+cards now share equal columns and put their action under the description, so
+a wide window shows two rows instead of one tall column.
 """
 
 import os
@@ -12,7 +14,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea  # noqa: E402
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
@@ -46,22 +48,73 @@ def _buttons(win) -> list[QPushButton]:
     return win.settings_tab.findChildren(QPushButton)
 
 
+def test_the_tools_page_scrolls_instead_of_claiming_the_window_height(window):
+    """Regression: the six cards made Tools taller than a short window.
+
+    The page was a plain widget, so its content minimum propagated to the
+    window and pushed the global Pause/Stop strip down under the taskbar.
+    A scroll area bounds that minimum; the bottom strip keeps its place.
+    """
+    scroll = window.settings_tab.findChild(QScrollArea)
+
+    assert scroll is not None
+    assert scroll.widgetResizable()
+    assert window.settings_tab.minimumSizeHint().height() < 100
+
+
+def test_the_tools_actions_are_inside_the_scroll_page(window):
+    scroll = window.settings_tab.findChild(QScrollArea)
+    page_buttons = set(scroll.widget().findChildren(QPushButton))
+
+    assert set(_buttons(window)) == page_buttons
+
+
 def test_the_actions_read_as_short_parallel_verbs(window):
     assert [button.text() for button in _buttons(window)] == [
         "Export report…",
-        "Review pairs…",
+        "Review matches…",
+        "Edit…",
+        "Clear…",
         "Edit…",
         "Clean up…",
     ]
 
 
-def test_the_three_buttons_share_one_width(window):
+def test_the_action_buttons_share_one_width(window):
     widths = {button.width() for button in _buttons(window)}
 
     assert len(widths) == 1
 
 
-def test_the_buttons_sit_in_the_middle_of_their_cards(window):
+def test_the_cards_form_two_rows_on_a_wide_page(window, qapp):
+    """Six cards in one column left most of the window empty and hid the last."""
+    window.tabs.setCurrentWidget(window.settings_tab)
+    window.resize(1536, 900)
+    qapp.processEvents()
+
+    grid = window._tools_grid
+    assert grid.width() > 1200
+    assert grid._cols == 3
+    rows = [grid.grid.getItemPosition(i)[0] for i in range(6)]
+    assert rows == [0, 0, 0, 1, 1, 1]
+    # Equal columns, not a ragged edge
+    assert len({card.width() for card in grid._cards}) == 1
+
+
+def test_the_cards_fall_back_to_fewer_columns_when_narrow(window):
+    """A card may not squeeze its icon, text and button below a usable width."""
+    grid = window._tools_grid
+    grid.resize(900, 600)
+    grid._relayout()
+    assert grid._cols == 2
+
+    grid.resize(600, 600)
+    grid._relayout()
+    assert grid._cols == 1
+
+
+def test_the_buttons_sit_at_the_bottom_of_their_cards(window):
     for button in _buttons(window):
         card = button.parentWidget()
-        assert abs(button.geometry().center().y() - card.rect().center().y()) <= 4
+        assert button.geometry().bottom() <= card.rect().bottom()
+        assert card.rect().bottom() - button.geometry().bottom() <= 24

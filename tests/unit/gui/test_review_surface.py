@@ -9,7 +9,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QSize, QSizeF, Qt  # noqa: E402
-from PySide6.QtGui import QColor, QImage, QPainter  # noqa: E402
+from PySide6.QtGui import QColor, QFont, QImage, QPainter  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget  # noqa: E402
 
@@ -17,7 +17,11 @@ import akin_video_finder.gui.app as gui_app  # noqa: E402
 import akin_video_finder.gui.widgets as gui_widgets  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
 from akin_video_finder.core.models import ProbeStatus  # noqa: E402
-from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
+from akin_video_finder.persistence.repository import (  # noqa: E402
+    DISMISS_REASON_FALSE_POSITIVE,
+    DISMISS_REASON_KEEP_DUPLICATES,
+    DatabaseRepository,
+)
 
 
 @pytest.fixture()
@@ -104,7 +108,7 @@ def test_pair_header_says_the_sentence_and_hides_raw_diagnostics(review) -> None
     texts = _labels(win._result_container)
     assert "Pair 1 of 1" in texts
     assert "Possible duplicate" in texts
-    assert "79.00% match" in texts
+    assert "79.00% frame match" in texts
     assert any(t == "38 of 48 sampled frames matched · trimmed copy · audio similar" for t in texts)
     assert not any("dist 0.105" in t or "mode=" in t for t in texts)
 
@@ -146,34 +150,39 @@ def test_only_the_best_metric_chip_is_marked(review) -> None:
     assert not any("GB" in text and "▲" in text for text in chip_texts)
 
 
-def test_a_decision_replaces_the_recommendation_badge(review) -> None:
+def test_a_decision_replaces_only_its_own_recommendation_badge(review) -> None:
     win, _repo, ids = review
     keeper = win.cards[ids[0]][0]
     keeper._decide("keep")
     peer = win.cards[ids[1]][0]
     assert keeper.kept_badge.text() == "✓ Kept"
-    assert peer.remove_badge.text() == "Remove"
+    assert peer.remove_badge.text() == ""
+    assert not peer.remove_button.isChecked()
     assert keeper.recommended_badge.text() == ""
-    assert peer.recommended_badge.text() == ""
 
 
-def test_ignore_is_a_neutral_action_with_no_keyboard_key(review) -> None:
-    """Ignore sits beside Keep/Mark rather than owning a page's accent.
+def test_the_pair_header_offers_both_hide_reasons(review) -> None:
+    """Two one-click reasons under one scope label.
 
-    The redesign puts the recurring action in every row, but the action is
-    not the page's primary button: blue is left for the one thing the page
-    starts (Compare), and no I keycap is added to a row that already has a
-    Compare window with its own shortcut.
+    The old Ignore action hid both "not a duplicate" and "keep both" while
+    recording only the first, so the reason now travels with the click.
     """
-    win, _repo, _ids = review
-    buttons = [
-        button
-        for button in win._pair_boxes[0].findChildren(QPushButton)
-        if button.text() == "Ignore pair"
-    ]
-    assert len(buttons) == 1
-    assert buttons[0].property("role") == "secondary"
-    assert buttons[0].findChildren(QLabel) == []
+    win, repo, _ids = review
+    box = win._pair_boxes[0]
+    texts = [label.text() for label in box.findChildren(QLabel)]
+    assert "Hide from all scans:" in texts
+    buttons = {button.text(): button for button in box.findChildren(QPushButton)}
+    assert "Ignore pair" not in buttons
+    for text in ("Keep duplicates", "False positive"):
+        assert buttons[text].property("role") == "secondary"
+        assert buttons[text].findChildren(QLabel) == []
+
+    buttons["Keep duplicates"].click()
+
+    stored = repo.get_dismissed_items()
+    assert len(stored) == 1
+    assert stored[0]["reason"] == DISMISS_REASON_KEEP_DUPLICATES
+    assert win.all_pairs == []
 
 
 def test_the_progress_reading_follows_a_decision(review) -> None:
@@ -184,18 +193,18 @@ def test_the_progress_reading_follows_a_decision(review) -> None:
     assert win._review_progress.value() == 100
 
 
-def test_ignoring_a_pair_offers_undo_and_undo_restores_it(review) -> None:
+def test_hiding_a_pair_offers_undo_and_undo_restores_it(review) -> None:
     win, repo, _ids = review
     comparison = win.all_pairs[0]
     box = win._pair_boxes[0]
     assert win._review_toast.isHidden()
 
-    win._dismiss_pair(comparison, box)
+    win._dismiss_pair(comparison, box, reason=DISMISS_REASON_FALSE_POSITIVE)
 
     assert win.all_pairs == []
-    assert win._review_toast._message.text() == "Pair ignored"
+    assert win._review_toast._message.text() == "Match hidden · False positive"
     assert not win._review_toast.isHidden()
-    assert repo.get_dismissed_pairs()
+    assert repo.get_dismissed_items()[0]["reason"] == DISMISS_REASON_FALSE_POSITIVE
 
     undo = next(
         button for button in win._review_toast.findChildren(QPushButton) if button.text() == "Undo"
@@ -267,35 +276,8 @@ def test_strictness_midpoint_is_the_untouched_default() -> None:
     assert gui_app._strictness_fields(100)["frame_match_max_distance"] == 0.06
 
 
-def test_marking_one_copy_for_removal_keeps_the_other(review) -> None:
-    win, _repo, ids = review
-    win.cards[ids[1]][0]._decide("remove")
-    assert win.decisions[ids[1]] == "remove"
-    assert win.decisions[ids[0]] == "keep"
-    assert win.cards[ids[0]][0].kept_badge.text() == "✓ Kept"
-
-
-def test_marking_the_kept_copy_for_removal_flips_the_first_to_keep(review) -> None:
-    """A pair must not lose both files.
-
-    Removing one copy auto-keeps its peer; clicking Remove on that peer used
-    to be accepted as well, leaving a pair whose only two files were both
-    selected for deletion. The invariant now moves the removal and keeps the
-    earlier copy.
-    """
-    win, _repo, ids = review
-    win.cards[ids[1]][0]._decide("remove")
-    win.cards[ids[0]][0]._decide("remove")
-
-    assert win.decisions[ids[0]] == "remove"
-    assert win.decisions[ids[1]] == "keep"
-    assert win.cards[ids[1]][0].kept_badge.text() == "✓ Kept"
-    assert win.fully_removed_sets() == []
-    assert win._quarantine_button.text() == "Marked files 1"
-
-
-def test_a_third_copy_still_lets_the_pair_keep_its_other_copy(review, tmp_path) -> None:
-    """The flip is pair-local: a set with another kept copy loses nothing."""
+def test_removing_copies_does_not_auto_keep_the_shared_copy(review, tmp_path) -> None:
+    """Explicit only: removing two peers leaves the shared copy untouched."""
     win, repo, ids = review
     root_id = repo.get_all_roots()[0]["id"]
     video = tmp_path / "v2.mp4"
@@ -307,264 +289,14 @@ def test_a_third_copy_still_lets_the_pair_keep_its_other_copy(review, tmp_path) 
     repo.commit()
     win.reload_data()
 
-    win.cards[ids[1]][0]._decide("remove")  # v1 out, v0 kept
+    win.cards[ids[1]][0]._decide("remove")
     card = next(c for c in win.cards[third] if ids[0] in c.peer_ids)
-    card._decide("remove")  # v2 out; its peer v0 is already kept
-
-    assert win.decisions[ids[0]] == "keep"
-    assert win.decisions[ids[1]] == "remove"
-    assert win.decisions[third] == "remove"
-    assert win.fully_removed_sets() == []
-
-
-def test_a_decided_copy_leaves_no_pair_half_marked(review, tmp_path) -> None:
-    """A mark on one copy used to complete only the pair it was made in.
-
-    Reported with a set of more than three copies: the pairs sharing the
-    decided copy kept one side marked and left the other blank. Every pair
-    now reads one kept and one removed.
-    """
-    win, repo, ids = review
-    root_id = repo.get_all_roots()[0]["id"]
-    extra = []
-    for i in (2, 3):
-        video = tmp_path / f"v{i}.mp4"
-        video.write_bytes(b"x")
-        file_id = repo.create_file(
-            root_id,
-            str(video),
-            str(video).lower(),
-            video.name,
-            ".mp4",
-            1,
-            1000 + i,
-            win.scan_id,
-        )
-        repo.create_pair_comparison(
-            win.scan_id, ids[0], file_id, "v1", "VERY_LIKELY", 1.0, 0.01, 12
-        )
-        extra.append(file_id)
-    repo.commit()
-    win.reload_data()
-
-    win.cards[ids[0]][0]._decide("remove")
-
-    assert win.cards[ids[0]][0].remove_badge.text() == "Remove"
-    for peer in (ids[1], *extra):
-        assert win.decisions[peer] == "keep"
-        card = next(c for c in win.cards[peer] if ids[0] in c.peer_ids)
-        assert card.kept_badge.text() == "✓ Kept"
-    assert win.fully_removed_sets() == []
-
-    # The Compare dialog builds its cards from the same decisions, so the
-    # pair it opens on reads one kept and one removed too.
-    comparison = next(
-        c for c in win.all_pairs if {c["file_a_id"], c["file_b_id"]} == {ids[0], extra[0]}
-    )
-    dialog = gui_app.CompareDialog(win, start_pair=comparison)
-    try:
-        peer_card = next(
-            card for card in dialog._dialog_cards if card.file_row["id"] == extra[0]
-        )
-        assert peer_card.kept_badge.text() == "✓ Kept"
-        assert peer_card.keep_button.isChecked()
-    finally:
-        dialog.close()
-        dialog.deleteLater()
-
-
-def test_deciding_one_copy_of_four_leaves_no_blank_side(review, tmp_path) -> None:
-    """Even where every copy is paired with every other, no pair is left
-    with one side marked and the other blank."""
-    win, repo, ids = review
-    root_id = repo.get_all_roots()[0]["id"]
-    copies = list(ids)
-    for i in (2, 3):
-        video = tmp_path / f"v{i}.mp4"
-        video.write_bytes(b"x")
-        copies.append(
-            repo.create_file(
-                root_id,
-                str(video),
-                str(video).lower(),
-                video.name,
-                ".mp4",
-                1,
-                1000 + i,
-                win.scan_id,
-            )
-        )
-    for index, first in enumerate(copies):
-        for second in copies[index + 1 :]:
-            if {first, second} == set(ids):
-                continue  # the fixture's own pair
-            repo.create_pair_comparison(
-                win.scan_id, first, second, "v1", "VERY_LIKELY", 1.0, 0.01, 12
-            )
-    repo.commit()
-    win.reload_data()
-
-    win.cards[ids[0]][0]._decide("keep")
-
-    assert len(win.all_pairs) == 6
-    for comparison in win.all_pairs:
-        assert win.decisions.get(comparison["file_a_id"])
-        assert win.decisions.get(comparison["file_b_id"])
-
-
-def test_keeping_the_other_copy_flips_the_first_to_remove(review) -> None:
-    """Keep is symmetric with Remove: a pair keeps one copy.
-
-    Keeping one copy and then keeping its peer used to leave two ✓ Kept
-    cards on one pair. The second keep now takes over, exactly as a second
-    remove already did.
-    """
-    win, _repo, ids = review
-    win.cards[ids[0]][0]._decide("keep")
-    win.cards[ids[1]][0]._decide("keep")
-
-    assert win.decisions[ids[1]] == "keep"
-    assert win.decisions[ids[0]] == "remove"
-    assert win.cards[ids[1]][0].kept_badge.text() == "✓ Kept"
-
-
-def test_a_loaded_half_decided_pair_is_completed(review) -> None:
-    """A pair cannot load with one side marked and the other blank.
-
-    A decision written before cross-pair completion existed — or made while
-    its other pair was hidden — used to reach the review as one ✓ Kept card
-    beside two unchecked buttons. Loading completes the pair.
-    """
-    win, repo, ids = review
-    repo.set_decision(win.scan_id, ids[0], "keep")
-    repo.commit()
-
-    win.reload_data()
-
-    assert win.decisions[ids[0]] == "keep"
-    assert win.decisions[ids[1]] == "remove"
-    assert win.cards[ids[0]][0].keep_button.isChecked()
-    assert win.cards[ids[1]][0].remove_button.isChecked()
-    assert win.cards[ids[1]][0].remove_badge.text() == "Remove"
-
-
-def test_loading_completes_a_chain_of_half_decided_pairs(review, tmp_path) -> None:
-    """A fill can complete the next pair along, so the pass repeats."""
-    win, repo, ids = review
-    root_id = repo.get_all_roots()[0]["id"]
-    video = tmp_path / "v2.mp4"
-    video.write_bytes(b"x")
-    third = repo.create_file(
-        root_id, str(video), str(video).lower(), video.name, ".mp4", 1, 1002, win.scan_id
-    )
-    repo.create_pair_comparison(win.scan_id, ids[1], third, "v1", "VERY_LIKELY", 1.0, 0.01, 12)
-    repo.commit()
-    repo.set_decision(win.scan_id, ids[0], "keep")
-    repo.commit()
-
-    win.reload_data()
-
-    for comparison in win.all_pairs:
-        assert bool(win.decisions.get(comparison["file_a_id"])) == bool(
-            win.decisions.get(comparison["file_b_id"])
-        )
-
-
-def test_un_ignoring_a_pair_completes_it_when_one_side_was_decided_hidden(
-    review, tmp_path
-) -> None:
-    """A pair ignored while a copy was decided comes back whole."""
-    win, repo, ids = review
-    root_id = repo.get_all_roots()[0]["id"]
-    video = tmp_path / "v2.mp4"
-    video.write_bytes(b"x")
-    third = repo.create_file(
-        root_id, str(video), str(video).lower(), video.name, ".mp4", 1, 1002, win.scan_id
-    )
-    repo.create_pair_comparison(win.scan_id, ids[0], third, "v1", "VERY_LIKELY", 1.0, 0.01, 12)
-    repo.commit()
-    win.reload_data()
-
-    key_a = win.files[ids[0]]["normalized_path_key"]
-    key_b = win.files[third]["normalized_path_key"]
-    repo.dismiss_pair(key_a, key_b)
-    repo.commit()
-    win.reload_data()
-
-    win.cards[ids[0]][0]._decide("keep")
-    assert win.decisions[ids[1]] == "remove"
-    assert not win.decisions.get(third)
-
-    repo.undismiss_pair(key_a, key_b)
-    win.withdraw_dismissal(key_a, key_b, None)
-
-    assert win.decisions[third] == "remove"
-
-
-def test_keep_then_keep_with_three_copies_keeps_the_acted_on_pair(
-    review, tmp_path
-) -> None:
-    """Each action completes every pair the decided copy appears in.
-
-    v0-v1: keep v0 → v1 removed. v0-v2: keep v2 → v0 becomes removed, and
-    the pairs v0 left half-decided are completed from v2's decision: v1 is
-    a duplicate of v2 too, so it stays removed. v1-v2: keep v1 → v2 becomes
-    removed and v0 follows v1's decision. No pair is left with only one
-    side marked.
-    """
-    win, repo, ids = review
-    root_id = repo.get_all_roots()[0]["id"]
-    video = tmp_path / "v2.mp4"
-    video.write_bytes(b"x")
-    third = repo.create_file(
-        root_id, str(video), str(video).lower(), video.name, ".mp4", 1, 1002, win.scan_id
-    )
-    repo.create_pair_comparison(win.scan_id, ids[0], third, "v1", "VERY_LIKELY", 1.0, 0.01, 12)
-    repo.create_pair_comparison(win.scan_id, ids[1], third, "v1", "VERY_LIKELY", 1.0, 0.01, 12)
-    repo.commit()
-    win.reload_data()
-
-    win.cards[ids[0]][0]._decide("keep")  # v0 kept, v1 removed
-    v2_card = next(c for c in win.cards[third] if ids[0] in c.peer_ids)
-    v2_card._decide("keep")  # v2 kept, v0 taken over, v1 follows v2
-
-    assert win.decisions[third] == "keep"
-    assert win.decisions[ids[0]] == "remove"
-    assert win.decisions[ids[1]] == "remove"
-
-    loser_card = next(c for c in win.cards[ids[1]] if third in c.peer_ids)
-    loser_card._decide("keep")  # v1 kept, v2 taken over, v0 follows v1
-
-    assert win.decisions[ids[1]] == "keep"
-    assert win.decisions[third] == "remove"
-    assert win.decisions[ids[0]] == "remove"
-    assert win.fully_removed_sets() == []
-
-
-def test_compare_keep_takes_over_a_kept_peer(review) -> None:
-    """The dialog's 1/2 keep shortcut follows the card's take-over rule."""
-    win, _repo, ids = review
-    win.apply_decision(ids[0], "keep")
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
-    try:
-        side = dialog._file_ids.index(ids[1])
-        dialog._keep(side)
-
-        assert win.decisions[ids[1]] == "keep"
-        assert win.decisions[ids[0]] == "remove"
-    finally:
-        dialog.close()
-        dialog.deleteLater()
-
-
-def test_undoing_the_second_keep_clears_both(review) -> None:
-    win, _repo, ids = review
-    win.cards[ids[0]][0]._decide("keep")
-    win.cards[ids[1]][0]._decide("keep")
-    win.cards[ids[1]][0]._decide(None)
+    card._decide("remove")
 
     assert not win.decisions.get(ids[0])
-    assert not win.decisions.get(ids[1])
+    assert win.decisions[ids[1]] == "remove"
+    assert win.decisions[third] == "remove"
+    assert win.fully_removed_sets() == []
 
 
 def test_legacy_all_removed_set_is_called_out_in_actions(review, tmp_path, monkeypatch) -> None:
@@ -606,14 +338,17 @@ def test_undoing_the_removal_clears_the_auto_keep(review) -> None:
     assert not win.decisions.get(ids[0])
 
 
-def test_a_second_click_on_keep_undoes_the_decision(review) -> None:
-    win, _repo, ids = review
+def test_a_legacy_keep_decision_still_reads_as_kept(review) -> None:
+    """Rows written before the pair-level split keep their meaning."""
+    win, repo, ids = review
+    repo.set_decision(win.scan_id, ids[0], "keep")
+    repo.commit()
+    win.reload_data()
+
     card = win.cards[ids[0]][0]
-    card.keep_button.click()
     assert win.decisions[ids[0]] == "keep"
-    card.keep_button.click()
-    assert not win.decisions.get(ids[0])
-    assert not win.decisions.get(ids[1])
+    assert card.kept_badge.text() == "✓ Kept"
+    assert not hasattr(card, "keep_button")
 
 
 def test_a_second_click_on_remove_undoes_the_decision(review) -> None:
@@ -626,6 +361,77 @@ def test_a_second_click_on_remove_undoes_the_decision(review) -> None:
     assert not win.decisions.get(ids[0])
 
 
+def test_the_mark_button_is_bold_and_compare_shows_its_key(review) -> None:
+    """The action must not read as an empty bar, and its key sits on the face."""
+    win, _repo, ids = review
+    card = win.cards[ids[0]][0]
+    assert "font-weight:600" in card.remove_button.styleSheet()
+
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    try:
+        left, right = dialog._dialog_cards
+        left_faces = [label.text() for label in left.remove_button.findChildren(QLabel)]
+        assert "Mark for removal" in left_faces
+        assert "F" in left_faces
+        right_faces = [label.text() for label in right.remove_button.findChildren(QLabel)]
+        assert "R" in right_faces
+        assert left.remove_button.accessibleName().startswith("Mark ")
+
+        # Each copy carries its own key, always
+        left_cap = next(w for w in left.remove_button.findChildren(gui_widgets.Keycap))
+        right_cap = next(w for w in right.remove_button.findChildren(gui_widgets.Keycap))
+        assert not left_cap.isHidden()
+        assert not right_cap.isHidden()
+
+        # Every other Compare button keeps the app's regular label weight
+        for button in (
+            dialog.marked_button,
+            dialog.close_button,
+            dialog.prev_button,
+            dialog.next_button,
+            dialog.undo_button,
+            dialog.keep_duplicates_button,
+            dialog.false_positive_button,
+        ):
+            assert button._label.font().weight() == QFont.Weight.Normal
+        mark_label = next(
+            label for label in left.remove_button.findChildren(QLabel)
+            if label.text() == "Mark for removal"
+        )
+        assert mark_label.font().weight() == QFont.Weight.DemiBold
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_compare_uses_one_key_per_copy(review) -> None:
+    """F and R name their copy, so neither depends on where focus sits."""
+    win, _repo, _ids = review
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    try:
+        left, right = dialog._dialog_cards
+        left_cap = next(w for w in left.remove_button.findChildren(gui_widgets.Keycap))
+        right_cap = next(w for w in right.remove_button.findChildren(gui_widgets.Keycap))
+        assert left_cap.text() == "F"
+        assert right_cap.text() == "R"
+
+        dialog._remove_side(0)
+        assert win.decisions.get(dialog._file_ids[0]) == "remove"
+        assert not win.decisions.get(dialog._file_ids[1])
+        assert dialog.index == 0
+        assert "Marked left copy" in dialog.status_label.text()
+
+        dialog._undo_last()
+        dialog._remove_side(1)
+        assert not win.decisions.get(dialog._file_ids[0])
+        assert win.decisions.get(dialog._file_ids[1]) == "remove"
+        assert dialog.index == 0
+        assert "Marked right copy" in dialog.status_label.text()
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
 def test_the_card_has_no_undo_button(review) -> None:
     win, _repo, ids = review
     card = win.cards[ids[0]][0]
@@ -633,25 +439,132 @@ def test_the_card_has_no_undo_button(review) -> None:
     assert "Undo decision" not in button_texts
 
 
-def test_a_double_click_does_not_cancel_the_decision(review) -> None:
+def test_a_double_click_on_remove_does_not_cancel_the_decision(review) -> None:
     """The second press of a double-click is not a second click.
 
     It reached the button as another ``clicked``, and the card's own
     "second click undoes" rule cancelled the decision the reviewer had just
-    made — a double-click on Keep left the pair untouched.
+    made — a double-click on Mark for removal left the file untouched.
     """
     win, _repo, ids = review
     card = win.cards[ids[0]][0]
 
     # A real double-click is click + dblclick; QTest.mouseDClick sends only
     # the dblclick half, so both are needed to describe the bug
-    QTest.mouseClick(card.keep_button, Qt.MouseButton.LeftButton)
-    assert win.decisions[ids[0]] == "keep"
-    QTest.mouseDClick(card.keep_button, Qt.MouseButton.LeftButton)
+    QTest.mouseClick(card.remove_button, Qt.MouseButton.LeftButton)
+    assert win.decisions[ids[0]] == "remove"
+    QTest.mouseDClick(card.remove_button, Qt.MouseButton.LeftButton)
 
-    assert win.decisions[ids[0]] == "keep"
-    assert card.keep_button.isChecked()
-    assert not card.remove_button.isChecked()
+    assert win.decisions[ids[0]] == "remove"
+    assert card.remove_button.isChecked()
+
+
+def test_compare_replaces_ignore_with_both_hide_reasons(review) -> None:
+    win, _repo, _ids = review
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    try:
+        keys = {shortcut.key().toString() for shortcut in dialog.findChildren(gui_app.QShortcut)}
+        assert {"1", "2", "F", "R", "M", "C"} <= keys
+        assert "I" not in keys
+        assert dialog.keep_duplicates_button.accessibleName().startswith("Keep duplicates")
+        assert dialog.false_positive_button.accessibleName().startswith("False positive")
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_compare_marked_files_follows_the_marks(review) -> None:
+    """The route to removal is visible exactly while there is something to act on."""
+    win, _repo, _ids = review
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    try:
+        assert not dialog.marked_button.isEnabled()
+
+        dialog._remove_side(0)
+
+        assert dialog.marked_button.isEnabled()
+        assert "1 file" in dialog.marked_button.accessibleName()
+
+        dialog._undo_last()
+        assert not dialog.marked_button.isEnabled()
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_compare_marked_files_opens_the_actions_dialog(review, qapp) -> None:
+    win, _repo, _ids = review
+    opened: list[bool] = []
+    win._show_actions_dialog = lambda: opened.append(True)
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    try:
+        dialog._remove_side(0)
+
+        dialog._open_marked_files()
+        assert dialog.isHidden()
+        qapp.processEvents()
+
+        assert opened == [True]
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_compare_r_marks_the_right_copy(review) -> None:
+    win, _repo, ids = review
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    try:
+        dialog._remove_side(1)
+
+        assert win.decisions[dialog._file_ids[1]] == "remove"
+        assert not win.decisions.get(dialog._file_ids[0])
+        assert dialog._file_ids[1] in ids
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_compare_undo_takes_back_a_card_button_mark(review) -> None:
+    """C works the same whether the mark came from F/R or the card's button."""
+    win, _repo, _ids = review
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    try:
+        fid = dialog._file_ids[0]
+        dialog._dialog_cards[0].remove_button.click()
+
+        assert win.decisions.get(fid) == "remove"
+        assert dialog.status_label.text() == "✓ Marked left copy for removal"
+
+        dialog._undo_last()
+
+        assert not win.decisions.get(fid)
+        assert dialog.status_label.text().startswith("Undid mark")
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_compare_undo_with_nothing_to_undo_says_so(review) -> None:
+    win, _repo, _ids = review
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    try:
+        dialog._undo_last()
+        assert dialog.status_label.text() == "Nothing to undo"
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_compare_navigation_says_which_pair_is_on_screen(review) -> None:
+    """Identical neighbours make a successful → look like a missed click."""
+    win, _repo, _ids = review
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    try:
+        dialog._move(1)
+        assert dialog.status_label.text() == "Pair 1 of 1"
+    finally:
+        dialog.close()
+        dialog.deleteLater()
 
 
 def test_compare_evidence_strip_names_itself(review) -> None:
@@ -668,12 +581,37 @@ def test_compare_evidence_strip_names_itself(review) -> None:
 def test_compare_empty_state_reports_the_run(review) -> None:
     win, _repo, _ids = review
     dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
-    dialog._ignore()
+    dialog._hide(DISMISS_REASON_KEEP_DUPLICATES)
     assert dialog._stack.currentWidget() is dialog._empty
-    assert "1 pair checked" in dialog._empty.body_label.text()
+    body = dialog._empty.body_label.text()
+    assert "1 pair checked" in body
+    assert "Hidden matches stay out of this scan and future scans" in body
     buttons = [b.text() for b in dialog._empty.findChildren(QPushButton)]
-    assert "Review ignored pairs" in buttons
+    assert "Review hidden matches" in buttons
+    assert "Go to Scan" in buttons
     assert "Scan again" not in buttons
+    first = dialog._empty.actions_layout.itemAt(0).widget()
+    second = dialog._empty.actions_layout.itemAt(1).widget()
+    assert first.text() == "Go to Scan"
+    assert first.property("role") == "primary"
+    assert second.text() == "Review hidden matches"
+
+
+def test_compare_empty_state_returns_to_scan(review, qapp) -> None:
+    win, _repo, _ids = review
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog._hide(DISMISS_REASON_KEEP_DUPLICATES)
+    win.tabs.setCurrentWidget(win._result_container)
+    button = next(
+        b for b in dialog._empty.findChildren(QPushButton) if b.text() == "Go to Scan"
+    )
+
+    button.click()
+    qapp.processEvents()
+    qapp.processEvents()
+
+    assert dialog.isHidden()
+    assert win.tabs.currentWidget() is win._scan_tab
 
 
 def test_compare_dialog_blurs_the_page_behind_it(review) -> None:
@@ -721,33 +659,72 @@ def test_backdrop_fills_the_device_area_not_the_logical_rect(qapp) -> None:
         window.close()
 
 
-def test_undoing_a_removal_clears_the_peer_keep_it_worked_with(review) -> None:
-    """The peer's keep is half of the pair's decision, even when it came first.
-
-    Keeping one copy before marking the other for removal left the pair
-    looking undecided after the second Mark for removal: the removal was
-    released but the keep it paired with stayed, so only one of the two
-    videos went back to the reviewer.
-    """
+def test_remove_only_touches_the_clicked_file(review) -> None:
     win, _repo, ids = review
-    win.apply_decision(ids[1], "keep")
-    card = win.cards[ids[0]][0]
-    # The keep completed the pair, so the removal is the peer's half of it
-    assert win.decisions[ids[0]] == "remove"
-    assert win.decisions[ids[1]] == "keep"
+    win.cards[ids[1]][0]._decide("remove")
 
-    card.remove_button.click()  # a second click on the active button undoes
-    assert not win.decisions.get(ids[0])
-    assert not win.decisions.get(ids[1])
-
-
-def test_undoing_a_keep_clears_the_peer_removal_it_worked_with(review) -> None:
-    win, _repo, ids = review
-    win.apply_decision(ids[1], "remove")
-    card = win.cards[ids[0]][0]
-    assert win.decisions[ids[0]] == "keep"
     assert win.decisions[ids[1]] == "remove"
-
-    card.keep_button.click()  # a second click on the active button undoes
     assert not win.decisions.get(ids[0])
+    assert win.cards[ids[0]][0].remove_badge.text() == ""
+
+
+def test_both_legacy_keeps_still_render(review) -> None:
+    """A scan reviewed before the split can carry two kept files."""
+    win, repo, ids = review
+    repo.set_decision(win.scan_id, ids[0], "keep")
+    repo.set_decision(win.scan_id, ids[1], "keep")
+    repo.commit()
+    win.reload_data()
+
+    assert win.decisions[ids[0]] == "keep"
+    assert win.decisions[ids[1]] == "keep"
+    assert win.cards[ids[0]][0].kept_badge.text() == "\u2713 Kept"
+    assert win.cards[ids[1]][0].kept_badge.text() == "\u2713 Kept"
+
+
+def test_a_loaded_legacy_keep_stays_half_decided(review) -> None:
+    win, repo, ids = review
+    repo.set_decision(win.scan_id, ids[0], "keep")
+    repo.commit()
+
+    win.reload_data()
+
+    assert win.decisions[ids[0]] == "keep"
     assert not win.decisions.get(ids[1])
+    assert win.cards[ids[1]][0].remove_button.isChecked() is False
+
+
+def test_compare_hides_the_pair_with_the_chosen_reason(review) -> None:
+    win, repo, _ids = review
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    try:
+        dialog._hide(DISMISS_REASON_FALSE_POSITIVE)
+
+        stored = repo.get_dismissed_items()
+        assert len(stored) == 1
+        assert stored[0]["reason"] == DISMISS_REASON_FALSE_POSITIVE
+        assert win.all_pairs == []
+        assert dialog._stack.currentWidget() is dialog._empty
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_undo_clears_only_the_clicked_file(review) -> None:
+    win, _repo, ids = review
+    win.cards[ids[0]][0]._decide("remove")
+    win.cards[ids[1]][0]._decide("remove")
+    win.cards[ids[1]][0]._decide(None)
+
+    assert win.decisions[ids[0]] == "remove"
+    assert not win.decisions.get(ids[1])
+
+
+def test_marking_both_sides_for_removal_is_flagged(review) -> None:
+    win, _repo, ids = review
+    win.cards[ids[0]][0]._decide("remove")
+    win.cards[ids[1]][0]._decide("remove")
+
+    assert win.decisions[ids[0]] == "remove"
+    assert win.decisions[ids[1]] == "remove"
+    assert win.fully_removed_sets()

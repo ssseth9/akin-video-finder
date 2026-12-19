@@ -150,13 +150,8 @@ def test_unequal_pair_still_names_one_keeper(make_window, qapp):
     assert not any(KEEPER in text for text in loser_texts)
 
 
-def test_undoing_a_keep_brings_the_keeper_recommendation_back(make_window, qapp):
-    """Keeping the losing copy hides the keeper's badge — and undoing restores it.
-
-    The keeper's card is repainted while the clicked card still carries its
-    keep, so a repaint that read the pair as decided left the keeper looking
-    unranked after the undo, as if the pair had never been ranked at all.
-    """
+def test_a_legacy_keep_leaves_the_other_recommendation_intact(make_window, qapp):
+    """A keep is explicit: the peer is not marked and keeps its badge."""
     win, ids = make_window("VERY_LIKELY", (1, 999))
     _pump(qapp, 0.2)
     cards = _cards(win, ids)
@@ -165,12 +160,13 @@ def test_undoing_a_keep_brings_the_keeper_recommendation_back(make_window, qapp)
     recommended = f"\u2605 {KEEPER}"
     assert keeper.recommended_badge.text() == recommended
 
-    loser.keep_button.click()
+    win.apply_decision(loser.file_row["id"], "keep")
     assert win.decisions[loser.file_row["id"]] == "keep"
-    assert keeper.recommended_badge.text() == ""
-    assert keeper.remove_badge.text() == "Remove"
+    assert not win.decisions.get(keeper.file_row["id"])
+    assert keeper.recommended_badge.text() == recommended
+    assert keeper.remove_badge.text() == ""
 
-    loser.keep_button.click()
+    win.apply_decision(loser.file_row["id"], None)
     assert not win.decisions.get(loser.file_row["id"])
     assert not win.decisions.get(keeper.file_row["id"])
     assert keeper.remove_badge.text() == ""
