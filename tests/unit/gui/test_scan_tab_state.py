@@ -453,16 +453,29 @@ class TestToolsCards:
 
 
 class TestNarrowScanLayout:
-    """The Scan page stacks its two cards when the row cannot fit.
+    """The Scan page stacks its two cards only when the row cannot fit.
 
-    At 1536 logical pixels and below the side-by-side row was wider than the
-    window: the right card ran past the edge and the Scan now button sat off
-    screen. Stacking keeps the primary action on screen.
+    The cards fit side by side at 1536, where the full-screen window lands on
+    a 4K display; an earlier fixed 1900 threshold stacked them there and
+    pushed the matching card below the fold. They stack at 786, where the
+    row would overflow and push Scan now off screen.
     """
 
-    def test_the_cards_stack_at_1536(self, make_window, qapp, tmp_path):
+    def test_the_cards_sit_side_by_side_at_1536(self, make_window, qapp, tmp_path):
         win = make_window(_config(tmp_path, roots=[]))
         win.resize(1536, 800)
+        win.show()
+        qapp.processEvents()
+        win._update_scan_layout()
+        assert win._scan_compact is False
+        button = win.scan_now_button
+        origin = button.mapTo(win, QPoint(0, 0))
+        assert origin.x() + button.width() <= win.width()
+        assert not win._scan_scroll.horizontalScrollBar().isVisible()
+
+    def test_the_cards_stack_at_786(self, make_window, qapp, tmp_path):
+        win = make_window(_config(tmp_path, roots=[]))
+        win.resize(786, 800)
         win.show()
         qapp.processEvents()
         win._update_scan_layout()
@@ -470,6 +483,7 @@ class TestNarrowScanLayout:
         button = win.scan_now_button
         origin = button.mapTo(win, QPoint(0, 0))
         assert origin.x() + button.width() <= win.width()
+        assert not win._scan_scroll.horizontalScrollBar().isVisible()
 
     def test_the_cards_sit_side_by_side_at_1920(self, make_window, qapp, tmp_path):
         win = make_window(_config(tmp_path, roots=[]))
@@ -509,18 +523,43 @@ class TestNarrowReviewLayout:
         assert grid._cols == 1
         assert win.minimumSizeHint().width() <= 786
 
-    def test_the_review_bars_sit_on_one_row_at_1536(self, make_window, qapp, tmp_path):
+    def test_the_review_bars_sit_on_one_row_when_the_window_fits_them(
+        self, make_window, qapp, tmp_path
+    ):
         win = make_window(_config(tmp_path), with_pair=True)
         win.tabs.setCurrentWidget(win._result_container)
-        win.resize(1536, 800)
         win.show()
+        qapp.processEvents()
+        bar = win._review_toolbar_bar
+        assert bar is not None
+        margins = win._review_toolbar_margins
+        needed = (
+            bar._leading.sizeHint().width()
+            + bar._trailing.sizeHint().width()
+            + bar.grid.horizontalSpacing()
+            + margins.left()
+            + margins.right()
+        )
+        win.resize(needed + 40, 800)
         qapp.processEvents()
         win._update_review_layout()
         assert win._review_compact is False
-        assert win._review_toolbar_bar is not None
-        assert win._review_toolbar_bar.compact is False
+        assert bar.compact is False
         assert win._pair_header_bars
         assert not win._pair_header_bars[0].compact
+        for group in (
+            bar._leading,
+            bar._trailing,
+            win._pair_header_bars[0]._trailing,
+        ):
+            layout = group.layout()
+            centers = {
+                layout.itemAt(i).widget().y() + layout.itemAt(i).widget().height() // 2
+                for i in range(layout.count())
+                if layout.itemAt(i) is not None
+                and layout.itemAt(i).widget() is not None
+            }
+            assert max(centers) - min(centers) <= 1
         grid = win._pair_boxes[0].findChild(gui_app.CardGrid)
         assert grid is not None
         assert grid._cols == 2

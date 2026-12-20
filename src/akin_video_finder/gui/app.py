@@ -1497,8 +1497,24 @@ class FlowLayout(QLayout):
         super().setGeometry(rect)
         self._do_layout(rect, False)
 
+    @staticmethod
+    def _item_hint(item: Any) -> QSize:
+        return item.sizeHint().expandedTo(item.minimumSize())
+
     def sizeHint(self) -> QSize:
-        return self.minimumSize()
+        width = 0
+        height = 0
+        for item in self._items:
+            hint = self._item_hint(item)
+            width += hint.width()
+            height = max(height, hint.height())
+        if self._items:
+            width += self._spacing * (len(self._items) - 1)
+        margins = self.contentsMargins()
+        return QSize(
+            width + margins.left() + margins.right(),
+            height + margins.top() + margins.bottom(),
+        )
 
     def minimumSize(self) -> QSize:
         size = QSize()
@@ -1513,21 +1529,36 @@ class FlowLayout(QLayout):
 
     def _do_layout(self, rect: QRect, test_only: bool) -> int:
         x = rect.x()
-        y = rect.y()
+        right = rect.x() + rect.width()
+        lines: list[tuple[int, int, list[tuple[Any, QSize, int]]]] = []
+        y = 0
         line_height = 0
+        line: list[tuple[Any, QSize, int]] = []
         for item in self._items:
-            hint = item.sizeHint()
+            hint = self._item_hint(item)
             next_x = x + hint.width() + self._spacing
-            if next_x - self._spacing > rect.right() and line_height > 0:
+            if next_x - self._spacing > right and line_height > 0:
+                lines.append((y, line_height, line))
+                line = []
                 x = rect.x()
                 y = y + line_height + self._spacing
                 next_x = x + hint.width() + self._spacing
                 line_height = 0
-            if not test_only:
-                item.setGeometry(QRect(QPoint(x, y), hint))
+            line.append((item, hint, x))
             x = next_x
             line_height = max(line_height, hint.height())
-        return y + line_height - rect.y()
+        if line:
+            lines.append((y, line_height, line))
+        total = y + line_height
+        if not test_only:
+            top = rect.y() + max(0, (rect.height() - total) // 2)
+            for line_y, height, items in lines:
+                for item, hint, item_x in items:
+                    offset = max(0, (height - hint.height()) // 2)
+                    item.setGeometry(
+                        QRect(QPoint(item_x, top + line_y + offset), hint)
+                    )
+        return total
 
 
 class ToolsActionGrid(QWidget):
@@ -4535,9 +4566,6 @@ _TASKBAR_EDGE_BOTTOM = 3
 _WINDOW_START_WIDTH = 1500
 _WINDOW_START_HEIGHT = 900
 _WINDOW_START_MARGIN = 24
-# The Scan page's two cards sit side by side only when that row fits. Below
-# this width they stack, so the page header's Scan now button stays on screen.
-_SCAN_WIDE_MIN_WIDTH = 1900
 # The Results toolbar and pair header fit on one row at and above this width.
 _REVIEW_WIDE_MIN_WIDTH = 1300
 
@@ -5548,14 +5576,54 @@ class MainWindow(QMainWindow):
         toolbar = QVBoxLayout()
         toolbar.setContentsMargins(10, 8, 8, 6)
         toolbar.setSpacing(6)
-        sort_widget = QWidget()
-        sort_row = FlowLayout(sort_widget, spacing=8)
+        leading_widget = QWidget()
+        leading_row = FlowLayout(leading_widget, spacing=8)
         actions_widget = QWidget()
         actions_row = FlowLayout(actions_widget, spacing=8)
+        match_label = QLabel("Match")
+        match_label.setFont(font_px(11, 400))
+        match_label.setStyleSheet(f"color:{token('text_muted')}")
+        leading_row.addWidget(match_label)
+        self._min_match_spin = QSpinBox()
+        self._min_match_spin.setRange(0, 100)
+        self._min_match_spin.setValue(self._result_min_match)
+        self._min_match_spin.setSuffix("%")
+        self._min_match_spin.setAccessibleName("Minimum match percentage")
+        leading_row.addWidget(self._min_match_spin)
+        to_label = QLabel("to")
+        to_label.setFont(font_px(11, 400))
+        to_label.setStyleSheet(f"color:{token('text_muted')}")
+        leading_row.addWidget(to_label)
+        self._max_match_spin = QSpinBox()
+        self._max_match_spin.setRange(0, 100)
+        self._max_match_spin.setValue(self._result_max_match)
+        self._max_match_spin.setSuffix("%")
+        self._max_match_spin.setAccessibleName("Maximum match percentage")
+        leading_row.addWidget(self._max_match_spin)
+        self._min_match_spin.valueChanged.connect(self._on_result_filter_changed)
+        self._max_match_spin.valueChanged.connect(self._on_result_filter_changed)
+        path_label = QLabel("Path")
+        path_label.setFont(font_px(11, 400))
+        path_label.setStyleSheet(f"color:{token('text_muted')}")
+        leading_row.addWidget(path_label)
+        self._path_filter = QLineEdit(self._result_path_filter)
+        self._path_filter.setPlaceholderText("Filter by path or file name")
+        self._path_filter.setClearButtonEnabled(True)
+        self._path_filter.setMinimumWidth(240)
+        self._path_filter.setMaximumWidth(420)
+        self._path_filter.setAccessibleName("Filter by path")
+        self._path_filter.setStyleSheet(
+            f"QLineEdit{{background:{token('surface_raised')};color:{token('text')};"
+            f"border:1px solid {token('border')};border-radius:5px;padding:3px 6px;}}"
+            f"QLineEdit:focus{{border-color:{token('focus')};}}"
+        )
+        path_label.setBuddy(self._path_filter)
+        self._path_filter.textChanged.connect(self._on_result_filter_changed)
+        leading_row.addWidget(self._path_filter)
         sort_label = QLabel("Sort by")
         sort_label.setFont(font_px(11, 400))
         sort_label.setStyleSheet(f"color:{token('text_muted')}")
-        sort_row.addWidget(sort_label)
+        leading_row.addWidget(sort_label)
         self._sort_combo = QComboBox()
         self._sort_combo.addItem("Best match", "match")
         self._sort_combo.addItem("Largest files", "size")
@@ -5576,69 +5644,24 @@ class MainWindow(QMainWindow):
         idx = self._sort_combo.findData(sort_key)
         self._sort_combo.setCurrentIndex(max(0, idx))
         self._sort_combo.currentIndexChanged.connect(self._on_result_view_changed)
-        sort_row.addWidget(self._sort_combo)
+        leading_row.addWidget(self._sort_combo)
         self._hide_decided_box = QCheckBox("Hide reviewed")
         self._hide_decided_box.setChecked(hide_decided)
         self._hide_decided_box.toggled.connect(self._on_result_view_changed)
-        sort_row.addWidget(self._hide_decided_box)
+        leading_row.addWidget(self._hide_decided_box)
         self._compact_box = QCheckBox("Compact rows")
         self._compact_box.setChecked(self._result_compact)
         self._compact_box.setToolTip("Shrink cards to the first contact-sheet row")
         self._compact_box.toggled.connect(self._on_compact_toggled)
-        sort_row.addWidget(self._compact_box)
+        leading_row.addWidget(self._compact_box)
         divider = QFrame()
         divider.setFrameShape(QFrame.Shape.VLine)
         divider.setStyleSheet(f"color:{token('divider')};")
-        sort_row.addWidget(divider)
+        leading_row.addWidget(divider)
         self._review_progress_label = QLabel()
         self._review_progress_label.setFont(tabular_font(font_px(11, 400)))
         self._review_progress_label.setStyleSheet(f"color:{token('text_muted')}")
-        sort_row.addWidget(self._review_progress_label)
-
-        filter_row = QHBoxLayout()
-        filter_row.setSpacing(6)
-        match_label = QLabel("Match")
-        match_label.setFont(font_px(11, 400))
-        match_label.setStyleSheet(f"color:{token('text_muted')}")
-        filter_row.addWidget(match_label)
-        self._min_match_spin = QSpinBox()
-        self._min_match_spin.setRange(0, 100)
-        self._min_match_spin.setValue(self._result_min_match)
-        self._min_match_spin.setSuffix("%")
-        self._min_match_spin.setAccessibleName("Minimum match percentage")
-        filter_row.addWidget(self._min_match_spin)
-        to_label = QLabel("to")
-        to_label.setFont(font_px(11, 400))
-        to_label.setStyleSheet(f"color:{token('text_muted')}")
-        filter_row.addWidget(to_label)
-        self._max_match_spin = QSpinBox()
-        self._max_match_spin.setRange(0, 100)
-        self._max_match_spin.setValue(self._result_max_match)
-        self._max_match_spin.setSuffix("%")
-        self._max_match_spin.setAccessibleName("Maximum match percentage")
-        filter_row.addWidget(self._max_match_spin)
-        self._min_match_spin.valueChanged.connect(self._on_result_filter_changed)
-        self._max_match_spin.valueChanged.connect(self._on_result_filter_changed)
-        path_label = QLabel("Path")
-        path_label.setFont(font_px(11, 400))
-        path_label.setStyleSheet(f"color:{token('text_muted')}")
-        filter_row.addWidget(path_label)
-        self._path_filter = QLineEdit(self._result_path_filter)
-        self._path_filter.setPlaceholderText("Filter by path or file name")
-        self._path_filter.setClearButtonEnabled(True)
-        self._path_filter.setMinimumWidth(240)
-        self._path_filter.setMaximumWidth(420)
-        self._path_filter.setAccessibleName("Filter by path")
-        self._path_filter.setStyleSheet(
-            f"QLineEdit{{background:{token('surface_raised')};color:{token('text')};"
-            f"border:1px solid {token('border')};border-radius:5px;padding:3px 6px;}}"
-            f"QLineEdit:focus{{border-color:{token('focus')};}}"
-        )
-        path_label.setBuddy(self._path_filter)
-        self._path_filter.textChanged.connect(self._on_result_filter_changed)
-        filter_row.addWidget(self._path_filter)
-        filter_row.addStretch(1)
-        toolbar.addLayout(filter_row)
+        leading_row.addWidget(self._review_progress_label)
         self._savings_dot = QLabel()
         self._savings_dot.setFixedSize(6, 6)
         self._savings_dot.setStyleSheet(f"background:{token('success')};border-radius:3px;")
@@ -5705,9 +5728,10 @@ class MainWindow(QMainWindow):
         hidden.triggered.connect(self._show_hidden_pairs_dialog)
         overflow.setMenu(menu)
         actions_row.addWidget(overflow)
-        top_bar = TwoRowBar(sort_widget, actions_widget, spacing=8)
+        top_bar = TwoRowBar(leading_widget, actions_widget, spacing=8)
         top_bar.set_compact(self._review_compact)
         self._review_toolbar_bar = top_bar
+        self._review_toolbar_margins = toolbar.contentsMargins()
         toolbar.addWidget(top_bar)
         page_layout.addLayout(toolbar)
         progress = QProgressBar()
@@ -6642,6 +6666,7 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
         scroll = QScrollArea()
+        self._scan_scroll = scroll
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         page = QWidget()
@@ -9364,14 +9389,22 @@ class MainWindow(QMainWindow):
         self._update_review_layout()
 
     def _update_scan_layout(self) -> None:
-        """Stack the Scan cards when the window is too narrow for one row."""
+        """Stack the Scan cards only when they cannot share one row."""
         home = getattr(self, "_scan_home", None)
         left = getattr(self, "_scan_left_card", None)
         right = getattr(self, "_scan_right_card", None)
         tab = getattr(self, "_scan_tab", None)
         if home is None or left is None or right is None or tab is None:
             return
-        compact = tab.width() < _SCAN_WIDE_MIN_WIDTH
+        margins = home.contentsMargins()
+        needed = (
+            left.minimumSizeHint().width()
+            + right.minimumSizeHint().width()
+            + max(home.horizontalSpacing(), 0)
+            + margins.left()
+            + margins.right()
+        )
+        compact = tab.width() < needed
         if compact == getattr(self, "_scan_compact", None):
             return
         self._scan_compact = compact
@@ -9390,9 +9423,22 @@ class MainWindow(QMainWindow):
 
     def _update_review_layout(self) -> None:
         """Stack the Results toolbar and pair headers on narrow windows."""
-        compact = self.width() < _REVIEW_WIDE_MIN_WIDTH
-        self._review_compact = compact
         bar = getattr(self, "_review_toolbar_bar", None)
+        if bar is not None:
+            margins = getattr(self, "_review_toolbar_margins", None)
+            horizontal = (
+                margins.left() + margins.right() if margins is not None else 0
+            )
+            needed = (
+                bar._leading.sizeHint().width()
+                + bar._trailing.sizeHint().width()
+                + max(bar.grid.horizontalSpacing(), 0)
+                + horizontal
+            )
+            compact = self.width() < needed
+        else:
+            compact = self.width() < _REVIEW_WIDE_MIN_WIDTH
+        self._review_compact = compact
         if bar is not None:
             with contextlib.suppress(RuntimeError):
                 bar.set_compact(compact)
