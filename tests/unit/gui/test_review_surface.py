@@ -116,6 +116,8 @@ def test_pair_header_says_the_sentence_and_hides_raw_diagnostics(review) -> None
 def test_the_details_dialog_keeps_the_raw_values(review) -> None:
     win, _repo, _ids = review
     dialog = gui_app.PairDetailsDialog(win, win.all_pairs[0])
+    dialog.show()
+    QApplication.processEvents()
     texts = " ".join(_labels(dialog))
     assert "trim-offset-trim" in texts
     assert "38 of 48" in texts
@@ -127,6 +129,9 @@ def test_the_details_dialog_keeps_the_raw_values(review) -> None:
     assert "1920 × 1080" in texts
     assert "5,000,000 bps" in texts
     assert "H.264" in texts
+    assert dialog.height() < 520
+    dialog.close()
+    dialog.deleteLater()
 
 
 def test_file_card_path_is_clickable_and_has_no_show_in_folder_link(review) -> None:
@@ -152,13 +157,21 @@ def test_only_the_best_metric_chip_is_marked(review) -> None:
 
 def test_a_decision_replaces_only_its_own_recommendation_badge(review) -> None:
     win, _repo, ids = review
-    keeper = win.cards[ids[0]][0]
-    keeper._decide("keep")
-    peer = win.cards[ids[1]][0]
-    assert keeper.kept_badge.text() == "✓ Kept"
-    assert peer.remove_badge.text() == ""
-    assert not peer.remove_button.isChecked()
-    assert keeper.recommended_badge.text() == ""
+    cards = [win.cards[ids[0]][0], win.cards[ids[1]][0]]
+    candidate = next(card for card in cards if card.recommend_remove)
+    keeper = next(card for card in cards if not card.recommend_remove)
+    assert candidate.recommendation_badge.text() == "★ Recommended to remove"
+    assert keeper.recommendation_badge.text() == ""
+
+    candidate._decide("remove")
+    assert candidate.remove_badge.text() == "Remove"
+    assert candidate.recommendation_badge.text() == ""
+    assert keeper.remove_badge.text() == ""
+    assert not keeper.remove_button.isChecked()
+    assert keeper.recommendation_badge.text() == ""
+
+    candidate._decide(None)
+    assert candidate.recommendation_badge.text() == "★ Recommended to remove"
 
 
 def test_the_pair_header_offers_both_hide_reasons(review) -> None:
@@ -374,7 +387,7 @@ def test_the_mark_button_is_bold_and_compare_shows_its_key(review) -> None:
         assert "Mark for removal" in left_faces
         assert "F" in left_faces
         right_faces = [label.text() for label in right.remove_button.findChildren(QLabel)]
-        assert "R" in right_faces
+        assert "G" in right_faces
         assert left.remove_button.accessibleName().startswith("Mark ")
 
         # Each copy carries its own key, always
@@ -395,7 +408,8 @@ def test_the_mark_button_is_bold_and_compare_shows_its_key(review) -> None:
         ):
             assert button._label.font().weight() == QFont.Weight.Normal
         mark_label = next(
-            label for label in left.remove_button.findChildren(QLabel)
+            label
+            for label in left.remove_button.findChildren(QLabel)
             if label.text() == "Mark for removal"
         )
         assert mark_label.font().weight() == QFont.Weight.DemiBold
@@ -404,8 +418,32 @@ def test_the_mark_button_is_bold_and_compare_shows_its_key(review) -> None:
         dialog.deleteLater()
 
 
+def test_marked_buttons_say_undo_mark(review) -> None:
+    win, _repo, ids = review
+    card = win.cards[ids[0]][0]
+    card._decide("remove")
+    assert card.remove_button.text() == "Undo mark"
+    assert card.remove_button.accessibleName() == "Undo removal mark for v0.mp4"
+    card._decide(None)
+    assert card.remove_button.text() == "Mark for removal"
+
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    try:
+        left, _right = dialog._dialog_cards
+        dialog._remove_side(0)
+        assert "Undo mark" in [label.text() for label in left.remove_button.findChildren(QLabel)]
+        assert left.remove_button.accessibleName().startswith("Undo removal mark for")
+        dialog._remove_side(0)
+        assert "Mark for removal" in [
+            label.text() for label in left.remove_button.findChildren(QLabel)
+        ]
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
 def test_compare_uses_one_key_per_copy(review) -> None:
-    """F and R name their copy, so neither depends on where focus sits."""
+    """F and G name their copy, so neither depends on where focus sits."""
     win, _repo, _ids = review
     dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
@@ -413,20 +451,36 @@ def test_compare_uses_one_key_per_copy(review) -> None:
         left_cap = next(w for w in left.remove_button.findChildren(gui_widgets.Keycap))
         right_cap = next(w for w in right.remove_button.findChildren(gui_widgets.Keycap))
         assert left_cap.text() == "F"
-        assert right_cap.text() == "R"
+        assert right_cap.text() == "G"
 
         dialog._remove_side(0)
         assert win.decisions.get(dialog._file_ids[0]) == "remove"
         assert not win.decisions.get(dialog._file_ids[1])
         assert dialog.index == 0
         assert "Marked left copy" in dialog.status_label.text()
+        assert dialog.marked_button.isEnabled()
 
+        dialog._remove_side(0)
+        assert not win.decisions.get(dialog._file_ids[0])
+        assert "Mark removed" in dialog.status_label.text()
+        assert "left copy" in dialog.status_label.text()
+        assert not dialog.marked_button.isEnabled()
+
+        # C restores the mark the second press cleared.
         dialog._undo_last()
+        assert win.decisions.get(dialog._file_ids[0]) == "remove"
+        dialog._undo_last()
+
         dialog._remove_side(1)
         assert not win.decisions.get(dialog._file_ids[0])
         assert win.decisions.get(dialog._file_ids[1]) == "remove"
         assert dialog.index == 0
         assert "Marked right copy" in dialog.status_label.text()
+
+        dialog._remove_side(1)
+        assert not win.decisions.get(dialog._file_ids[1])
+        assert "Mark removed" in dialog.status_label.text()
+        assert "right copy" in dialog.status_label.text()
     finally:
         dialog.close()
         dialog.deleteLater()
@@ -464,8 +518,14 @@ def test_compare_replaces_ignore_with_both_hide_reasons(review) -> None:
     dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         keys = {shortcut.key().toString() for shortcut in dialog.findChildren(gui_app.QShortcut)}
-        assert {"1", "2", "F", "R", "M", "C"} <= keys
+        assert {"1", "2", "F", "G", "M", "C"} <= keys
         assert "I" not in keys
+        shortcuts = {
+            shortcut.key().toString(): shortcut
+            for shortcut in dialog.findChildren(gui_app.QShortcut)
+        }
+        assert not shortcuts["F"].autoRepeat()
+        assert not shortcuts["G"].autoRepeat()
         assert dialog.keep_duplicates_button.accessibleName().startswith("Keep duplicates")
         assert dialog.false_positive_button.accessibleName().startswith("False positive")
     finally:
@@ -510,7 +570,7 @@ def test_compare_marked_files_opens_the_actions_dialog(review, qapp) -> None:
         dialog.deleteLater()
 
 
-def test_compare_r_marks_the_right_copy(review) -> None:
+def test_compare_g_marks_the_right_copy(review) -> None:
     win, _repo, ids = review
     dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
@@ -524,8 +584,30 @@ def test_compare_r_marks_the_right_copy(review) -> None:
         dialog.deleteLater()
 
 
+def test_compare_keys_toggle_from_the_keyboard(review, qapp) -> None:
+    win, _repo, _ids = review
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    try:
+        dialog.show()
+        qapp.processEvents()
+        left_id, right_id = dialog._file_ids
+
+        QTest.keyClick(dialog, Qt.Key.Key_F)
+        assert win.decisions.get(left_id) == "remove"
+        QTest.keyClick(dialog, Qt.Key.Key_F)
+        assert not win.decisions.get(left_id)
+
+        QTest.keyClick(dialog, Qt.Key.Key_G)
+        assert win.decisions.get(right_id) == "remove"
+        QTest.keyClick(dialog, Qt.Key.Key_G)
+        assert not win.decisions.get(right_id)
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
 def test_compare_undo_takes_back_a_card_button_mark(review) -> None:
-    """C works the same whether the mark came from F/R or the card's button."""
+    """C works the same whether the mark came from F/G or the card's button."""
     win, _repo, _ids = review
     dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
@@ -602,9 +684,7 @@ def test_compare_empty_state_returns_to_scan(review, qapp) -> None:
     dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
     dialog._hide(DISMISS_REASON_KEEP_DUPLICATES)
     win.tabs.setCurrentWidget(win._result_container)
-    button = next(
-        b for b in dialog._empty.findChildren(QPushButton) if b.text() == "Go to Scan"
-    )
+    button = next(b for b in dialog._empty.findChildren(QPushButton) if b.text() == "Go to Scan")
 
     button.click()
     qapp.processEvents()
@@ -612,6 +692,44 @@ def test_compare_empty_state_returns_to_scan(review, qapp) -> None:
 
     assert dialog.isHidden()
     assert win.tabs.currentWidget() is win._scan_tab
+
+
+def test_compare_opens_window_modal_so_the_frame_overlay_can_take_focus(
+    review, monkeypatch
+) -> None:
+    win, _repo, _ids = review
+    seen: list[Qt.WindowModality] = []
+
+    def fake_exec(dialog):
+        seen.append(dialog.windowModality())
+        return 0
+
+    monkeypatch.setattr(gui_app.CompareDialog, "exec", fake_exec)
+    win._show_compare()
+
+    assert seen == [Qt.WindowModality.WindowModal]
+
+
+def test_a_compare_card_frame_opens_the_overlay_over_the_main_window(
+    review, monkeypatch
+) -> None:
+    win, _repo, _ids = review
+    monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: b"")
+    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog.show()
+    QApplication.processEvents()
+    try:
+        dialog._dialog_cards[0].frame_requested.emit(1.0)
+        QApplication.processEvents()
+        overlay = next(
+            o for o in gui_app._FRAME_OVERLAYS if o.isVisible() and o._host is win
+        )
+        assert overlay._cover is dialog
+        overlay.close()
+        QApplication.processEvents()
+    finally:
+        dialog.close()
+        dialog.deleteLater()
 
 
 def test_compare_dialog_blurs_the_page_behind_it(review) -> None:

@@ -61,36 +61,36 @@ def _to_int(value: Any) -> int | None:
         return None
 
 
+def _normalize_rotation(value: Any) -> int | None:
+    try:
+        return int(round(float(value))) % 360
+    except (TypeError, ValueError):
+        return None
+
+
 def parse_rotation(ffprobe_data: dict[str, Any]) -> int | None:
-    """Extract rotation from FFprobe data.
+    """Extract rotation from FFprobe data, normalized to 0..359.
 
-    Rotation can be in tags or side data.
-
-    Args:
-        ffprobe_data: Parsed FFprobe JSON data.
-
-    Returns:
-        Rotation in degrees, or None if not found.
+    Rotation can be in tags or side data, as an integer or a float string
+    (``-90``, ``90.0``, ``450``). Normalizing makes the portrait check work
+    for every spelling.
     """
-    # Check tags first
     tags = ffprobe_data.get("tags", {})
     if "rotate" in tags:
-        try:
-            return int(tags["rotate"])
-        except (ValueError, TypeError):
-            pass
+        rotation = _normalize_rotation(tags["rotate"])
+        if rotation is not None:
+            return rotation
 
     # ffprobe emits display-matrix rotation under side_data_list. Older
     # containers still write a tags.rotate value, handled above.
     side_data = ffprobe_data.get("side_data_list") or ffprobe_data.get("side_data", [])
     for item in side_data:
         if item.get("side_data_type") == "Display Matrix":
-            rotation = item.get("rotation")
-            if rotation is not None:
-                try:
-                    return int(rotation)
-                except (ValueError, TypeError):
-                    pass
+            rotation_value = item.get("rotation")
+            if rotation_value is not None:
+                rotation = _normalize_rotation(rotation_value)
+                if rotation is not None:
+                    return rotation
 
     return None
 
@@ -265,8 +265,11 @@ def probe_file(
             timed_out = threading.Event()
 
             def _on_timeout() -> None:
-                timed_out.set()
-                _kill_process_tree(process)
+                # The process may have exited just before the timer fired;
+                # a clean exit must never be reported as a timeout.
+                if process.poll() is None:
+                    timed_out.set()
+                    _kill_process_tree(process)
 
             watchdog = threading.Timer(timeout_seconds, _on_timeout)
             watchdog.daemon = True
@@ -296,14 +299,16 @@ def probe_file(
             stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
             stderr_thread.start()
             try:
-                stdout = process.stdout.read() if process.stdout is not None else b""
-            except (OSError, ValueError):
-                stdout = b""
-            with contextlib.suppress(OSError, ValueError):
-                process.wait()
-            stderr_thread.join(timeout=5)
+                try:
+                    stdout = process.stdout.read() if process.stdout is not None else b""
+                except (OSError, ValueError):
+                    stdout = b""
+                with contextlib.suppress(OSError, ValueError):
+                    process.wait()
+                stderr_thread.join(timeout=5)
+            finally:
+                watchdog.cancel()
             stderr = b"".join(stderr_parts)
-            watchdog.cancel()
 
         if watch is not None and watch.interrupted:
             raise ScanInterruptedError(f"FFprobe interrupted for {file_path}")

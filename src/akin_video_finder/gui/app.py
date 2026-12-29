@@ -8,6 +8,7 @@ decision controls persisted to the review_decisions table.
 
 import atexit
 import contextlib
+import ctypes
 import faulthandler
 import json
 import logging
@@ -15,11 +16,13 @@ import math
 import os
 import queue
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import traceback
+import weakref
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -28,12 +31,14 @@ from html import escape
 from pathlib import Path
 from typing import Any, override
 
+import shiboken6
 from PySide6.QtCore import (
     QEvent,
     QObject,
     QPoint,
     QRect,
     QSize,
+    QStandardPaths,
     Qt,
     QThread,
     QTimer,
@@ -56,6 +61,7 @@ from PySide6.QtGui import (
     QPainter,
     QPalette,
     QPixmap,
+    QScreen,
     QShortcut,
 )
 from PySide6.QtWidgets import (
@@ -109,6 +115,7 @@ from akin_video_finder.application.analysis import (
 from akin_video_finder.application.exact_match import CLASS_EXACT
 from akin_video_finder.application.maintenance import CleanupService
 from akin_video_finder.application.scan_service import ScanService, fingerprint_matches
+from akin_video_finder.configuration.loader import save_tool_paths
 from akin_video_finder.configuration.models import ActionsConfig, Config, MatchingConfig
 from akin_video_finder.core.models import ProgressEvent, ScanStatus
 from akin_video_finder.core.path_utils import get_path_key
@@ -131,6 +138,11 @@ from akin_video_finder.gui.theme import (
     tabular_font,
     token,
 )
+from akin_video_finder.gui.tool_setup import (
+    DOWNLOAD_URL,
+    VideoToolSetupDialog,
+    locate_tool_pair,
+)
 from akin_video_finder.gui.widgets import (
     BackdropBlur,
     Badge,
@@ -141,8 +153,17 @@ from akin_video_finder.gui.widgets import (
     KeyedButton,
     PageHeader,
     WrappedLabel,
+    blurred_snapshot,
+    paint_blurred_snapshot,
 )
 from akin_video_finder.infrastructure.console_signals import ignore_ctrl_c
+from akin_video_finder.infrastructure.video_tools import (
+    VideoToolHealth,
+    check_video_tools,
+    discover_video_tools,
+    validate_tool,
+    winget_executable,
+)
 from akin_video_finder.infrastructure.windows_platform import taskbar_edge_and_thickness
 from akin_video_finder.metadata.frames import extract_frame_png
 from akin_video_finder.persistence.repository import (
@@ -182,6 +203,9 @@ _HIDDEN_MATCHES_BODY = (
 # replacement before the old window closes, and this keeps the new Python
 # object alive while the old one is deleted. `run_gui` owns the first one.
 _ACTIVE_WINDOW: Any = None
+_TITLE_BAR_DARK: bool | None = None
+_TITLE_BAR_FILTER: Any = None
+_TITLE_BAR_FILTER_APP: Any = None
 
 # The palette the platform handed us before an explicit theme replaced it.
 # "Follow system" restores this rather than the style's standard palette: the
@@ -324,9 +348,74 @@ def _level_color(level: str) -> str:
     return _ui_color(light or default_light, dark or default_dark)
 
 
-def _count(n: int, singular: str) -> str:
+def _release_dialog(widget: Any) -> None:
+    """Schedule a dialog for deletion when it supports it (test doubles may not)."""
+    delete_later = getattr(widget, "deleteLater", None)
+    if delete_later is not None:
+        delete_later()
+
+
+def _count(n: int, singular: str, plural: str | None = None) -> str:
     """Format a count with its unit: "1 pair", "2 pairs"."""
-    return f"{n:,} {singular if n == 1 else singular + 's'}"
+    if n == 1:
+        return f"{n:,} {singular}"
+    return f"{n:,} {plural or singular + 's'}"
+
+
+def _destructive_confirm(
+    parent: QWidget | None,
+    title: str,
+    text: str,
+    accept_label: str,
+    informative: str | None = None,
+) -> bool:
+    """Ask before a destructive action with a named danger button."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle(title)
+    box.setText(text)
+    if informative:
+        box.setInformativeText(informative)
+    accept = box.addButton(accept_label, QMessageBox.ButtonRole.AcceptRole)
+    apply_button_role(accept, "danger")
+    cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(cancel)
+    box.setEscapeButton(cancel)
+    box.exec()
+    return box.clickedButton() is accept
+
+
+def _completion_message(
+    parent: QWidget | None,
+    title: str,
+    summary: str,
+    informative: str = "",
+    details: str = "",
+) -> None:
+    """Report a finished file action without clipping its title or context."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Information)
+    box.setWindowTitle(title)
+    box.setText(summary)
+    if informative:
+        box.setInformativeText(informative)
+    if details:
+        box.setDetailedText(details)
+    box.setMinimumWidth(440)
+    box.addButton(QMessageBox.StandardButton.Ok)
+    box.exec()
+
+
+def _picker_start_directory(remembered: str | None) -> str:
+    """Start a folder picker at the last folder, Videos, or the home folder."""
+    if remembered and Path(remembered).is_dir():
+        return remembered
+    videos = QStandardPaths.writableLocation(
+        QStandardPaths.StandardLocation.MoviesLocation
+    )
+    if videos and Path(videos).is_dir():
+        return videos
+    return str(Path.home())
 
 
 def _savings_text(minimum: int, maximum: int) -> str:
@@ -431,7 +520,9 @@ def _phase_stalled(state: dict[str, Any], now: float) -> bool:
     are withdrawn.
     """
     idle = now - state["last_progress_at"]
-    return idle > max(_STALL_MIN_SECONDS, _STALL_INTERVAL_FACTOR * state["max_interval"])
+    return bool(
+        idle > max(_STALL_MIN_SECONDS, _STALL_INTERVAL_FACTOR * float(state["max_interval"]))
+    )
 
 
 # ----- scan log ---------------------------------------------------------
@@ -445,6 +536,8 @@ def _phase_stalled(state: dict[str, Any], now: float) -> bool:
 # wall of paths is more than you want.
 
 _LOG_STAMP_FORMAT = "%H:%M:%S.%f"  # trimmed to milliseconds on insert
+_LOG_EMPTY_TEXT = "Nothing logged yet — run a scan to start."
+_LOG_FILTER_EMPTY_TEXT = "No log lines match the current filter."
 _LOG_GAP = "  "  # between the timestamp and the line, in the copied text
 _LOG_PHASE_WIDTH = 22  # one past "Confirming lookalikes" — the longest label
 # Shown by default — the timeline gives each one the rail mark and the
@@ -502,6 +595,7 @@ _PHASE_LABELS: dict[str, str] = {
     "probing": "Reading details",
     "hashing": "Finding exact copies",
     "signing": "Reading video frames",
+    "headbag": "Matching video starts",
     "blocking": "Finding lookalikes",
     "verifying": "Confirming lookalikes",
     "offset": "Checking for shifted copies",
@@ -572,6 +666,7 @@ _PHASE_UNITS: dict[str, str] = {
     "probing": "file",
     "hashing": "file",
     "signing": "file",
+    "headbag": "file",
     "fingerprinting": "file",
     "blocking": "pair",
     "verifying": "pair",
@@ -649,7 +744,7 @@ _PATH_START = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
 _ERROR_STAGE_PREFIXES: tuple[tuple[str, str], ...] = (
     ("Hash failed for", "hashing"),
     ("Signature failed for", "signing"),
-    ("Head window failed for", "offset"),
+    ("Matching video starts failed for", "headbag"),
     ("Fingerprint failed for", "fingerprinting"),
     ("Audio signature failed for", "audio"),
     ("Audio fingerprint failed for", "audio"),
@@ -812,9 +907,7 @@ class _ScanLogView(QPlainTextEdit):
         if event.button() == Qt.MouseButton.LeftButton:
             point = event.position().toPoint()
             cursor = self.cursorForPosition(point)
-            block_rect = self.blockBoundingGeometry(cursor.block()).translated(
-                self.contentOffset()
-            )
+            block_rect = self.blockBoundingGeometry(cursor.block()).translated(self.contentOffset())
             # A click below the last row lands on the nearest block too;
             # only a point inside the row it names opens anything
             if block_rect.contains(point):
@@ -902,6 +995,14 @@ def _app_icon() -> QIcon:
 
 def _build_id() -> str:
     """Git short hash for the title bar, or '' when unavailable."""
+    bundled = _resource_path("resources", "build-info.txt")
+    try:
+        if bundled.is_file():
+            build = bundled.read_text(encoding="utf-8").strip()
+            if build:
+                return build
+    except OSError:
+        pass
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
@@ -1156,6 +1257,21 @@ class SheetLoader(QObject):
         sheet_path = self.sheets_dir / sheet_name(file_row)
         return str(sheet_path) if sheet_path.exists() else None
 
+    def cancel_pending(self) -> None:
+        """Drop queued jobs and stale-mark the queue without stopping workers."""
+        self.pending.clear()
+        while True:
+            try:
+                self._sheet_queue.get_nowait()
+            except queue.Empty:
+                break
+        self.pending_changed.emit(0)
+
+    def set_ffmpeg_path(self, ffmpeg_path: str) -> None:
+        """Use a repaired FFmpeg path and let failed sheets retry at once."""
+        self.ffmpeg_path = ffmpeg_path
+        self.failed.clear()
+
     def request(self, file_row: dict[str, Any], duration_s: float, *, priority: int = 0) -> None:
         """Queue a contact-sheet render.
 
@@ -1240,6 +1356,13 @@ class SheetLoader(QObject):
             # Stale — already rendered, expired by the watchdog, or
             # superseded by a newer job for the same path
             if entry is None or entry[2] != seq:
+                continue
+            if sheet_path.exists():
+                # A cancelled in-flight job may have just produced this sheet;
+                # resolve the new request without rendering the same file twice.
+                self.pending.pop(sheet_path, None)
+                self._results.put(("resolved", file_row["id"], str(sheet_path), True, True))
+                self._results.put(("pending", len(self.pending)))
                 continue
             # Deadline starts now that the job has a worker — queued
             # time doesn't count against the render budget
@@ -1380,9 +1503,7 @@ class CardGrid(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
-        )
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(0, 0, 0, 0)
         self._cards: list[QWidget] = []
@@ -1391,6 +1512,15 @@ class CardGrid(QWidget):
     def add_card(self, card: QWidget) -> None:
         self._cards.append(card)
         self._relayout()
+
+    @override
+    def minimumSizeHint(self) -> QSize:
+        # A two-column grid must still shrink to one column when the window
+        # narrows. Its layout minimum is the width of every column in use, so
+        # reporting it here would freeze the grid at two columns and let the
+        # right card clip instead of restacking.
+        hint = super().minimumSizeHint()
+        return QSize(self.CARD_MIN_WIDTH, hint.height())
 
     def _relayout(self) -> None:
         cols = max(1, min(len(self._cards), self.width() // self.CARD_MIN_WIDTH))
@@ -1499,7 +1629,8 @@ class FlowLayout(QLayout):
 
     @staticmethod
     def _item_hint(item: Any) -> QSize:
-        return item.sizeHint().expandedTo(item.minimumSize())
+        hint: QSize = item.sizeHint().expandedTo(item.minimumSize())
+        return hint
 
     def sizeHint(self) -> QSize:
         width = 0
@@ -1555,9 +1686,7 @@ class FlowLayout(QLayout):
             for line_y, height, items in lines:
                 for item, hint, item_x in items:
                     offset = max(0, (height - hint.height()) // 2)
-                    item.setGeometry(
-                        QRect(QPoint(item_x, top + line_y + offset), hint)
-                    )
+                    item.setGeometry(QRect(QPoint(item_x, top + line_y + offset), hint))
         return total
 
 
@@ -1969,9 +2098,7 @@ class SheetView(ClickableLabel):
             return
         if self._crop_top:
             height = max(1, self._full_pixmap.height() // 3)
-            pixmap = self._full_pixmap.copy(
-                0, 0, self._full_pixmap.width(), height
-            )
+            pixmap = self._full_pixmap.copy(0, 0, self._full_pixmap.width(), height)
         else:
             pixmap = self._full_pixmap
         super().setPixmap(pixmap)
@@ -2092,7 +2219,7 @@ class FileCard(QFrame):
         file_row: dict[str, Any],
         probe: dict[str, Any] | None,
         peers: Sequence[tuple[dict[str, Any], dict[str, Any] | None]],
-        is_keeper: bool,
+        recommend_remove: bool,
         reasons: list[str],
         tie_label: str | None = None,
         remove_key: str | None = None,
@@ -2102,7 +2229,7 @@ class FileCard(QFrame):
         self.main_window = window
         self.file_row = file_row
         self.peer_ids = [row["id"] for row, _p in peers if row["id"] != file_row["id"]]
-        self.is_keeper = is_keeper
+        self.recommend_remove = recommend_remove
         self.tie_label = tie_label
         self.sheet_path: str | None = None
         self._sheet_requested = False
@@ -2203,12 +2330,12 @@ class FileCard(QFrame):
             chip.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             metrics_row.addWidget(chip)
         metrics_row.addStretch(1)
-        self.recommended_badge = Badge("★ Recommended", "recommended")
+        self.recommendation_badge = Badge("★ Recommended to remove", "recommended_remove")
         self.tie_badge = Badge(tie_label or "", "neutral")
         self.kept_badge = Badge("✓ Kept", "kept")
         self.remove_badge = Badge("Remove", "remove")
         badges = (
-            self.recommended_badge,
+            self.recommendation_badge,
             self.tie_badge,
             self.kept_badge,
             self.remove_badge,
@@ -2218,9 +2345,7 @@ class FileCard(QFrame):
             badge.hide()
         layout.addWidget(self.metrics_strip)
         widest_badge = max(badge.sizeHint().width() for badge in badges)
-        self.setMinimumWidth(
-            max(420, metrics_row.minimumSize().width() + widest_badge + 8)
-        )
+        self.setMinimumWidth(max(420, metrics_row.minimumSize().width() + widest_badge + 8))
 
         if reasons:
             self.setToolTip("\n".join(reasons))
@@ -2285,6 +2410,11 @@ class FileCard(QFrame):
             logger.exception(f"Sheet request failed for {self.file_row.get('original_path')}")
             self.set_sheet_failed()
 
+    def retry_sheet(self) -> None:
+        """Allow a sheet request again after the renderer was repaired."""
+        self._sheet_requested = False
+        self.ensure_sheet()
+
     @override
     def paintEvent(self, event: Any) -> None:
         super().paintEvent(event)
@@ -2336,20 +2466,41 @@ class FileCard(QFrame):
 
     def set_decision(self, decision: str | None) -> None:
         self._decision = decision
-        self.remove_button.setChecked(decision == "remove")
+        checked = decision == "remove"
+        self.remove_button.setChecked(checked)
+        label = "Undo mark" if checked else "Mark for removal"
+        accessible = (
+            f"Undo removal mark for {self._file_name}"
+            if checked
+            else f"Mark {self._file_name} for removal"
+        )
         if isinstance(self.remove_button, KeyedButton):
             # The label carries its own colour, so QSS :checked cannot
             # recolour the face behind it.
-            self.remove_button.set_label_color(
-                token("danger") if decision == "remove" else token("text")
-            )
+            self.remove_button.set_label_text(label)
+            self.remove_button.set_label_color(token("danger") if checked else token("text"))
+        else:
+            self.remove_button.setText(label)
+        self.remove_button.setAccessibleName(accessible)
+        self.remove_button.setAccessibleDescription(
+            "Click again to clear the removal mark"
+            if checked
+            else "Marks this copy for removal only"
+        )
+        self.remove_button.setToolTip(
+            "Click to clear the removal mark" if checked else "Mark this copy for removal"
+        )
         pair_decided = decision is not None
-        recommended_visible = bool(self.is_keeper) and not self.tie_label and not pair_decided
+        recommendation_visible = (
+            bool(self.recommend_remove) and not self.tie_label and not pair_decided
+        )
         tie_visible = bool(self.tie_label) and not pair_decided
         kept_visible = decision == "keep"
         remove_visible = decision == "remove"
-        self.recommended_badge.setText("★ Recommended" if recommended_visible else "")
-        self.recommended_badge.setVisible(recommended_visible)
+        self.recommendation_badge.setText(
+            "★ Recommended to remove" if recommendation_visible else ""
+        )
+        self.recommendation_badge.setVisible(recommendation_visible)
         self.tie_badge.setText(self.tie_label or "" if tie_visible else "")
         self.tie_badge.setVisible(tie_visible)
         self.kept_badge.setText("✓ Kept" if kept_visible else "")
@@ -2413,9 +2564,7 @@ class FileCard(QFrame):
         if self._compact:
             # One contact-sheet row: keep the crop's own aspect so the tiles
             # are not squashed into the shorter card.
-            self.image_label.setFixedHeight(
-                max(70, int(width * (SHEET_ASPECT / SHEET_ROWS)))
-            )
+            self.image_label.setFixedHeight(max(70, int(width * (SHEET_ASPECT / SHEET_ROWS))))
             return
         self.image_label.setFixedHeight(min(int(width * SHEET_ASPECT), SHEET_MAX_HEIGHT))
 
@@ -2436,8 +2585,10 @@ class FileCard(QFrame):
         if pixmap.isNull():
             # Corrupt/truncated cache file — drop it so a later paint
             # re-renders, and don't leave the card on 'rendering…'.
-            # sheet_path stays unset, so that retry isn't skipped above.
+            # Clear the request flag too, or ensure_sheet() keeps returning
+            # early and the retry never happens.
             Path(path).unlink(missing_ok=True)
+            self._sheet_requested = False
             self.set_sheet_failed()
             return
         self.sheet_path = path
@@ -2492,6 +2643,12 @@ def _release_frame_loader(loader: _FrameLoadThread) -> None:
     loader.deleteLater()
 
 
+def _close_overlay_when_host_dies(reference: Any) -> None:
+    overlay = reference()
+    if overlay is not None and shiboken6.isValid(overlay):
+        overlay._host = None
+        overlay.close()
+
 
 class FrameOverlay(QWidget):
     """Borderless side-by-side view of one real frame from both files.
@@ -2501,20 +2658,30 @@ class FrameOverlay(QWidget):
     click lands outside both pictures, on a right click anywhere, on Escape,
     or on the corner X. On a picture the left button pans instead. It writes
     nothing and changes no review decision.
+
+    It is its own full-screen top-level window above the window it covers, not
+    a child of it: an owned tool window is clipped to its parent and disappears
+    behind it while the parent is moved. It paints a blurred screen snapshot
+    itself, so the window is opaque and takes every click instead of passing
+    clicks through to the window underneath.
     """
 
     def __init__(
         self,
-        parent: QWidget,
+        host: QWidget,
         left_path: Path,
         right_path: Path,
         timestamp: float,
         ffmpeg_path: str,
+        cover: QWidget | None = None,
     ) -> None:
-        super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        super().__init__(
+            None,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint,
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         self.setAutoFillBackground(False)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         # The cursor follows the pictures: a hand over a frame (drag to pan),
@@ -2532,7 +2699,10 @@ class FrameOverlay(QWidget):
         self._pan = QPoint(0, 0)
         self._dragging = False
         self._last_drag = QPoint()
-        self._backdrop: BackdropBlur | None = None
+        self._host: QWidget | None = host.window()
+        self._cover: QWidget | None = cover.window() if cover is not None else None
+        self._screen: QScreen | None = None
+        self._backdrop: QPixmap | None = None
         self.close_button = QPushButton("✕", self)
         self.close_button.setFixedSize(28, 28)
         self.close_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2544,34 +2714,84 @@ class FrameOverlay(QWidget):
             "QPushButton:hover {background:rgba(0,0,0,0.8);}"
         )
         self.close_button.clicked.connect(self.close)
+        if self._host is not None:
+            self._host.installEventFilter(self)
+            reference = weakref.ref(self)
+            self._host.destroyed.connect(
+                lambda _obj=None, ref=reference: _close_overlay_when_host_dies(ref)
+            )
+        if self._cover is not None:
+            self._cover.installEventFilter(self)
+            cover_reference = weakref.ref(self)
+            self._cover.destroyed.connect(
+                lambda _obj=None, ref=cover_reference: _close_overlay_when_host_dies(ref)
+            )
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+        _FRAME_OVERLAYS.add(self)
         self._loader = _FrameLoadThread(left_path, right_path, timestamp, ffmpeg_path)
         _FRAME_LOADERS.add(self._loader)
         self._loader.loaded.connect(self._on_loaded)
-        self._loader.finished.connect(
-            lambda loader=self._loader: _release_frame_loader(loader)
-        )
+        self._loader.finished.connect(lambda loader=self._loader: _release_frame_loader(loader))
         self._loader.start()
 
     @override
     def showEvent(self, event: Any) -> None:
-        top = self.parentWidget().window() if self.parentWidget() else None
-        if top is not None:
-            origin = top.mapToGlobal(QPoint(0, 0))
-            self.setGeometry(origin.x(), origin.y(), top.width(), top.height())
-            if self._backdrop is None:
-                self._backdrop = BackdropBlur(top)
-            self._backdrop.refresh()
-        self._place_close_button()
+        self._cover_screen()
+        self._refresh_backdrop()
         super().showEvent(event)
+        self.raise_()
+        self.activateWindow()
         self.setFocus(Qt.FocusReason.OtherFocusReason)
 
     @override
-    def hideEvent(self, event: Any) -> None:
-        if self._backdrop is not None:
-            self._backdrop.hide()
-            self._backdrop.deleteLater()
-            self._backdrop = None
-        super().hideEvent(event)
+    def closeEvent(self, event: Any) -> None:
+        _FRAME_OVERLAYS.discard(self)
+        for watched in (self._host, self._cover):
+            if watched is not None:
+                with contextlib.suppress(RuntimeError):
+                    watched.removeEventFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            with contextlib.suppress(RuntimeError):
+                app.removeEventFilter(self)
+        super().closeEvent(event)
+
+    @override
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if (
+            self.isVisible()
+            and isinstance(watched, QWidget)
+            and watched.window() is not self
+            and event.type() in (QEvent.Type.KeyPress, QEvent.Type.ShortcutOverride)
+        ):
+            if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self.close()
+            return True
+        if watched is self._host or watched is self._cover:
+            kind = event.type()
+            if kind == QEvent.Type.Hide or (
+                kind == QEvent.Type.WindowStateChange and watched.isMinimized()
+            ):
+                self.close()
+        return super().eventFilter(watched, event)
+
+    def _cover_screen(self) -> None:
+        host = self._host
+        screen = host.screen() if host is not None else None
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        if screen is None:
+            return
+        self._screen = screen
+        self.setGeometry(screen.geometry())
+        self._place_close_button()
+
+    def _refresh_backdrop(self) -> None:
+        host = self._host
+        self._backdrop = blurred_snapshot(host) if host is not None else None
+        self.update()
 
     @override
     def resizeEvent(self, event: Any) -> None:
@@ -2644,9 +2864,17 @@ class FrameOverlay(QWidget):
 
     @override
     def paintEvent(self, _event: Any) -> None:
-        if self._left_image.isNull() or self._right_image.isNull():
-            return
         painter = QPainter(self)
+        paint_blurred_snapshot(painter, self, self._backdrop)
+        if self._left_image.isNull() or self._right_image.isNull():
+            painter.setPen(QColor(255, 255, 255))
+            painter.setFont(font_px(13, 500))
+            painter.drawText(
+                self.rect(),
+                Qt.AlignmentFlag.AlignCenter,
+                self._error or "Loading…",
+            )
+            return
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         for pane, target, image in self._layout_frames():
             painter.save()
@@ -2706,6 +2934,12 @@ class FrameOverlay(QWidget):
         super().keyPressEvent(event)
 
 
+# Open overlays stay referenced here: an unparented top-level QWidget is owned
+# by its Python wrapper, so the caller's local reference would otherwise
+# destroy the window as soon as _open_pair_frame returns.
+_FRAME_OVERLAYS: set[FrameOverlay] = set()
+
+
 class PairDetailsDialog(QDialog):
     """The raw evidence behind a pair, kept out of the review surface.
 
@@ -2722,7 +2956,7 @@ class PairDetailsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Pair details")
-        self.resize(760, 560)
+        self.setMinimumWidth(680)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 14)
         layout.setSpacing(10)
@@ -2823,8 +3057,8 @@ class PairDetailsDialog(QDialog):
 
 class CompareDialog(QDialog):
     """Side-by-side pair triage — sheets at readable size, one keystroke
-    per outcome (←/→ move, 1 keep duplicates, 2 false positive, F marks the
-    left copy, R marks the right copy, C undo, Esc close).
+    per outcome (←/→ move, 1 keep duplicates, 2 false positive, F toggles
+    the left copy's removal mark, G toggles the right, C undo, Esc close).
     Decisions write through the main window so Result stays in sync; a
     single rebuild happens on close."""
 
@@ -2877,9 +3111,11 @@ class CompareDialog(QDialog):
             )
         elif getattr(window, "_result_sort", "match") == "savings":
             self.pairs.sort(
-                key=lambda c: -min(
-                    window.files[c["file_a_id"]].get("size", 0),
-                    window.files[c["file_b_id"]].get("size", 0),
+                key=lambda c: (
+                    -min(
+                        window.files[c["file_a_id"]].get("size", 0),
+                        window.files[c["file_b_id"]].get("size", 0),
+                    )
                 )
             )
         self.index = self._index_of_pair(start_pair)
@@ -2990,9 +3226,7 @@ class CompareDialog(QDialog):
         # left, so every key that changes pair or state says what it did.
         self.status_label = QLabel("")
         self.status_label.setFont(font_px(10, 600))
-        self.status_label.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.status_label.setMinimumWidth(220)
         hint_row.addWidget(self.status_label, 0)
         footer_outer.addLayout(hint_row)
@@ -3023,8 +3257,7 @@ class CompareDialog(QDialog):
             "False positive", "2", "left", "secondary", label_weight=400
         )
         self.false_positive_button.setToolTip(
-            "These are not duplicates. Hide this pair from this and every "
-            "future scan."
+            "These are not duplicates. Hide this pair from this and every future scan."
         )
         self.false_positive_button.setAccessibleName("False positive, hide from all scans")
         self.false_positive_button.clicked.connect(
@@ -3064,12 +3297,16 @@ class CompareDialog(QDialog):
             (Qt.Key.Key_1, lambda: self._hide(DISMISS_REASON_KEEP_DUPLICATES)),
             (Qt.Key.Key_2, lambda: self._hide(DISMISS_REASON_FALSE_POSITIVE)),
             (Qt.Key.Key_F, lambda: self._remove_side(0)),
-            (Qt.Key.Key_R, lambda: self._remove_side(1)),
+            (Qt.Key.Key_G, lambda: self._remove_side(1)),
             (Qt.Key.Key_M, self._open_marked_files),
             (Qt.Key.Key_C, self._undo_last),
         ):
             sc = QShortcut(QKeySequence(key), self)
             sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            if key in (Qt.Key.Key_F, Qt.Key.Key_G):
+                # These keys toggle a decision; a held key must not flip it
+                # back and forth.
+                sc.setAutoRepeat(False)
             sc.activated.connect(slot)
 
         self._show()
@@ -3108,7 +3345,9 @@ class CompareDialog(QDialog):
             self.resize(_COMPARE_PAIR_WIDTH, 760)
             return
         width = min(_COMPARE_PAIR_WIDTH, available.width())
-        margins = self.layout().contentsMargins()
+        dialog_layout = self.layout()
+        assert dialog_layout is not None
+        margins = dialog_layout.contentsMargins()
         # Set the sheet heights arithmetically instead of asking the cards
         # after a layout pass: a hidden dialog's layout does not hand child
         # widgets their geometry, so the width the cards would report is
@@ -3118,16 +3357,15 @@ class CompareDialog(QDialog):
             CARD_MAX_WIDTH,
             max(
                 0,
-                (width - margins.left() - margins.right() - self._panels.spacing())
-                // 2,
+                (width - margins.left() - margins.right() - self._panels.spacing()) // 2,
             ),
         )
         for card in self._dialog_cards:
-            card_margins = card.layout().contentsMargins()
+            card_layout = card.layout()
+            assert card_layout is not None
+            card_margins = card_layout.contentsMargins()
             inner = card_width - card_margins.left() - card_margins.right()
-            card.image_label.setFixedHeight(
-                min(int(inner * SHEET_ASPECT), SHEET_MAX_HEIGHT)
-            )
+            card.image_label.setFixedHeight(min(int(inner * SHEET_ASPECT), SHEET_MAX_HEIGHT))
         needed = self._content_height() + margins.top() + margins.bottom()
         height = min(max(needed, 560), available.height())
         self.resize(width, height)
@@ -3145,20 +3383,16 @@ class CompareDialog(QDialog):
         layout's own ``sizeHint`` understates the pair's height.
         """
         layout = self._content.layout()
+        assert layout is not None
         margins = layout.contentsMargins()
         heights = [self._header_widget.sizeHint().height()]
         if self._dialog_cards:
-            heights.append(
-                max(card.sizeHint().height() for card in self._dialog_cards)
-            )
+            heights.append(max(card.sizeHint().height() for card in self._dialog_cards))
         if not self.evidence_row.isHidden():
             heights.append(self.evidence_row.sizeHint().height())
         heights.append(self._footer_widget.sizeHint().height())
         return (
-            sum(heights)
-            + layout.spacing() * (len(heights) - 1)
-            + margins.top()
-            + margins.bottom()
+            sum(heights) + layout.spacing() * (len(heights) - 1) + margins.top() + margins.bottom()
         )
 
     @override
@@ -3287,7 +3521,7 @@ class CompareDialog(QDialog):
             (fb, self.mw.probes.get(fb["id"]) or {}),
         ]
         self._dialog_cards = []
-        keeper_id, _reasons, tie_label = self.mw._pair_keeper(
+        keeper_id, reasons, tie_label = self.mw._pair_keeper(
             peers,
             c["classification"],
         )
@@ -3300,18 +3534,18 @@ class CompareDialog(QDialog):
                 f,
                 probe,
                 peers,
-                f["id"] == keeper_id,
-                [],
+                keeper_id is not None and f["id"] != keeper_id,
+                reasons.get(f["id"], []),
                 tie_label,
-                remove_key="F" if i == 0 else "R",
+                remove_key="F" if i == 0 else "G",
             )
             card.frame_requested.connect(
                 lambda timestamp, comparison=c: self.mw._open_pair_frame(
-                    comparison, timestamp, parent=self
+                    comparison, timestamp, host=self.mw, cover=self
                 )
             )
             # Undo is chronological for the card's own Mark button too, not
-            # just for F/R; F/R apply directly and do not pass through here.
+            # just for F/G; F/G apply directly and do not pass through here.
             card.decision_changed.connect(self._on_card_decision)
             # Same window as the previous pair, so the sheet slot keeps
             # its height — a card born at its minimum height painted the
@@ -3393,7 +3627,9 @@ class CompareDialog(QDialog):
     def _show_current_details(self) -> None:
         if self.pairs and self._file_ids:
             index = max(0, min(self.index, len(self.pairs) - 1))
-            PairDetailsDialog(self.mw, self.pairs[index], self).exec()
+            details = PairDetailsDialog(self.mw, self.pairs[index], self)
+            details.exec()
+            details.deleteLater()
 
     def _prefetch(self, ahead: int = 6) -> None:
         """Warm the cache for upcoming pairs — by the time the user
@@ -3421,11 +3657,12 @@ class CompareDialog(QDialog):
             self._announce(f"Pair {self.index + 1} of {len(self.pairs)}")
 
     def _remove_side(self, side: int) -> None:
-        """Mark one named copy for removal — F is the left, R the right.
+        """Toggle one named copy's removal mark — F is the left, G the right.
 
         The side belongs to the key, not to whichever card had focus, so a
-        reviewer never has to check which copy the next R would take. The
-        pair stays on screen: the badge confirms the mark, and → moves on.
+        reviewer never has to check which copy the next G would take. A
+        second press clears the mark. The pair stays on screen: the badge
+        confirms the change, and → moves on.
         """
         if not self._file_ids or self._stale():
             return
@@ -3433,9 +3670,7 @@ class CompareDialog(QDialog):
         side_name = "left" if side == 0 else "right"
         fid = self._file_ids[side]
         previous = self.mw.decisions.get(fid) or None
-        if previous == "remove":
-            self._announce(f"Already marked · {side_name} copy", tone="muted")
-            return
+        decision = None if previous == "remove" else "remove"
         self._remember(
             {
                 "kind": "decision",
@@ -3444,19 +3679,25 @@ class CompareDialog(QDialog):
                 "pair": self.pairs[self.index],
             }
         )
-        self.mw.apply_decision(fid, "remove")
+        self.mw.apply_decision(fid, decision)
         self.dirty = True
         self._update_marked_button()
-        self._announce(
-            f"✓ Marked {side_name} copy for removal · Pair {self.index + 1} of "
-            f"{len(self.pairs)}",
-            tone="success",
-        )
+        if decision == "remove":
+            self._announce(
+                f"✓ Marked {side_name} copy for removal · Pair {self.index + 1} of "
+                f"{len(self.pairs)}",
+                tone="success",
+            )
+        else:
+            self._announce(
+                f"Mark removed · {side_name} copy · Pair {self.index + 1} of {len(self.pairs)}",
+                tone="muted",
+            )
 
     def _on_card_decision(self, file_id: int, previous: Any, decision: Any) -> None:
         """Record a card-button decision so C can take it back.
 
-        F/R apply through the window and never emit this; only the card's
+        F/G apply through the window and never emit this; only the card's
         own Mark button does, so one action never enters the stack twice.
         """
         if not self.pairs:
@@ -3501,9 +3742,7 @@ class CompareDialog(QDialog):
             self.dirty = True
             self._update_marked_button()
             self._show_pair(action["pair"])
-            self._announce(
-                "Undid mark" + self._pair_suffix(), tone="success"
-            )
+            self._announce("Undid mark" + self._pair_suffix(), tone="success")
             return
         mw = self.mw
         mw.repository.undismiss_pair(action["key_a"], action["key_b"])
@@ -3518,9 +3757,7 @@ class CompareDialog(QDialog):
         self.dirty = True
         self._show_pair(pair)
         if still_hidden:
-            self._announce(
-                "Undid hide · still hidden by another copy", tone="muted"
-            )
+            self._announce("Undid hide · still hidden by another copy", tone="muted")
         else:
             self._announce("Undid hide" + self._pair_suffix(), tone="success")
 
@@ -3564,8 +3801,7 @@ class CompareDialog(QDialog):
         self.marked_button.set_label_text(f"Marked files {marked}" if marked else "Marked files")
         if marked:
             self.marked_button.setToolTip(
-                f"Review {_count(marked, 'file')} marked for removal and choose "
-                "Move or Delete (M)"
+                f"Review {_count(marked, 'file')} marked for removal and choose Move or Delete (M)"
             )
             self.marked_button.setAccessibleName(f"Marked files, {_count(marked, 'file')}")
         else:
@@ -3688,6 +3924,7 @@ class AppearanceDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.addStretch(1)
         cancel = QPushButton("Cancel")
+        apply_button_role(cancel, "secondary")
         cancel.clicked.connect(self.reject)
         buttons.addWidget(cancel)
         save = QPushButton("Apply")
@@ -3733,6 +3970,15 @@ class ProtectedFoldersDialog(QDialog):
         outer.addWidget(intro)
         self.list_widget = QListWidget()
         self.list_widget.setAccessibleName("Protected folders")
+        self.list_widget.currentRowChanged.connect(lambda _row: self._update_remove_enabled())
+        self._empty_state = EmptyState(
+            "shield",
+            "No protected folders yet",
+            "Add a folder to protect it from actions.",
+            parent=self,
+        )
+        self._empty_state.hide()
+        outer.addWidget(self._empty_state, 1)
         outer.addWidget(self.list_widget, 1)
         edit_row = QHBoxLayout()
         edit_row.setSpacing(8)
@@ -3740,17 +3986,17 @@ class ProtectedFoldersDialog(QDialog):
         apply_button_role(add, "secondary")
         add.clicked.connect(self._add_folder)
         edit_row.addWidget(add)
-        remove = QPushButton("Remove selected")
-        apply_button_role(remove, "ghost")
-        remove.clicked.connect(self._remove_selected)
-        edit_row.addWidget(remove)
+        self._remove_button = QPushButton("Remove selected")
+        apply_button_role(self._remove_button, "secondary")
+        self._remove_button.clicked.connect(self._remove_selected)
+        edit_row.addWidget(self._remove_button)
         edit_row.addStretch(1)
         outer.addLayout(edit_row)
         actions = QHBoxLayout()
         actions.setSpacing(8)
         actions.addStretch(1)
         cancel = QPushButton("Cancel")
-        apply_button_role(cancel, "ghost")
+        apply_button_role(cancel, "secondary")
         cancel.clicked.connect(self.reject)
         actions.addWidget(cancel)
         save = QPushButton("Save")
@@ -3761,17 +4007,29 @@ class ProtectedFoldersDialog(QDialog):
         self._reload()
 
     def _reload(self) -> None:
+        self.list_widget.blockSignals(True)
         self.list_widget.clear()
         self.list_widget.addItems(self.paths)
+        self.list_widget.blockSignals(False)
+        has_paths = bool(self.paths)
+        self.list_widget.setVisible(has_paths)
+        self._empty_state.setVisible(not has_paths)
+        self._update_remove_enabled()
+
+    def _update_remove_enabled(self) -> None:
+        self._remove_button.setEnabled(self.list_widget.currentRow() >= 0)
 
     def _add_folder(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "Protect a folder")
+        path = QFileDialog.getExistingDirectory(
+            self,
+            "Choose folder to protect",
+            _picker_start_directory(self.main_window._last_picker_dir),
+        )
         if not path:
             return
+        self.main_window._last_picker_dir = path
         key = os.path.normcase(str(Path(path).resolve(strict=False)))
-        existing = {
-            os.path.normcase(str(Path(item).resolve(strict=False))) for item in self.paths
-        }
+        existing = {os.path.normcase(str(Path(item).resolve(strict=False))) for item in self.paths}
         if key not in existing:
             self.paths.append(path)
             self._reload()
@@ -3784,6 +4042,26 @@ class ProtectedFoldersDialog(QDialog):
             self.list_widget.setCurrentRow(min(row, len(self.paths) - 1))
 
 
+class _ActionWorker(QThread):
+    """Run a file action off the GUI thread with its own DB connection."""
+
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, work: Callable[[], Any], parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._work = work
+
+    def run(self) -> None:
+        try:
+            result = self._work()
+        except Exception as exc:
+            logger.exception("Background file action failed")
+            self.failed.emit(str(exc))
+            return
+        self.succeeded.emit(result)
+
+
 class ActionsDialog(QDialog):
     """Review marked files: move them to a chosen folder, or delete
     (Recycle Bin first); also manages prior quarantined/moved items."""
@@ -3793,6 +4071,7 @@ class ActionsDialog(QDialog):
         self.main_window = window
         self.service = ActionService(window.repository, window.config.actions.protected_paths)
         self._last_move_dir: str | None = None
+        self._action_worker: _ActionWorker | None = None
         self.setWindowTitle("Actions for marked files")
         self.resize(1100, 640)
         outer = QVBoxLayout(self)
@@ -3905,15 +4184,27 @@ class ActionsDialog(QDialog):
                 "QTableWidget{background:transparent;border:none;}"
                 f"QHeaderView::section{{background:transparent;color:{token('text_muted')};"
                 "border:none;border-bottom:1px solid "
-                f"{token('divider')};padding:4px 6px;font-weight:600;}}"
-                + _thin_scrollbar_style()
+                f"{token('divider')};padding:4px 6px;font-weight:600;}}" + _thin_scrollbar_style()
             )
             header_view = table.horizontalHeader()
             header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-            header_view.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            header_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
             gap_row = 16
             table.verticalHeader().setMinimumSectionSize(gap_row)
             table.setRowHeight(0, gap_row)
+            widest_size = max(
+                (
+                    table.fontMetrics().horizontalAdvance(_format_size(r.size))
+                    for r in plan.removals
+                ),
+                default=0,
+            )
+            size_column_width = max(
+                widest_size,
+                header_view.sectionSizeHint(1),
+                table.fontMetrics().horizontalAdvance("999.99 GB"),
+            ) + 28
+            table.setColumnWidth(1, size_column_width)
             for row, removal in enumerate(plan.removals, start=1):
                 path = Path(removal.path)
                 cell = QTableWidgetItem(path.name)
@@ -3943,7 +4234,9 @@ class ActionsDialog(QDialog):
                 "Mark copies in Results, then come back here to move or delete them.",
             )
             empty.add_action("Back to Results", "primary", self._back_to_results)
+            self.content_layout.addStretch(1)
             self._add_indented(empty)
+            self.content_layout.addStretch(1)
 
         if plan.skipped:
             box = QGroupBox(f"{_count(len(plan.skipped), 'file')} skipped by the safety check")
@@ -3966,13 +4259,24 @@ class ActionsDialog(QDialog):
                     "deleted": token("text_muted"),
                     "failed": token("danger"),
                 }.get(a["status"], token("text_muted"))
-                label = QLabel(
-                    f"<span style='color:{status_color}'>{a['status']}</span> "
-                    f"{Path(a['source_path']).name}"
+                destination = (
+                    a["source_path"]
+                    if a["status"] == "restored"
+                    else (a.get("quarantine_path") or a["source_path"])
                 )
+                label = QLabel(
+                    f"<span style='color:{status_color}'>{escape(str(a['status']))}</span> "
+                    f"{escape(Path(a['source_path']).name)}"
+                    f"<br><span style='color:{token('text_muted')}'>"
+                    f"{escape(str(destination))}</span>"
+                )
+                label.setWordWrap(True)
                 label.setToolTip(f"{a['source_path']} → {a['quarantine_path']}")
                 action_row.addWidget(label, 1)
-                if a["status"] == "executed":
+                quarantine_exists = bool(
+                    a.get("quarantine_path") and Path(a["quarantine_path"]).exists()
+                )
+                if a["status"] in {"executed", "pending", "failed"} and quarantine_exists:
                     restore = QPushButton("Restore")
                     apply_button_role(restore, "secondary")
                     restore.clicked.connect(lambda _c=False, aid=a["id"]: self._restore(aid))
@@ -3980,11 +4284,17 @@ class ActionsDialog(QDialog):
                 actions_layout.addLayout(action_row)
             self._add_indented(box)
 
-        if pending:
-            pending_size = sum(Path(a["quarantine_path"]).stat().st_size for a in pending)
+        pending_sizes: list[int] = []
+        for a in pending:
+            try:
+                pending_sizes.append(Path(a["quarantine_path"]).stat().st_size)
+            except OSError:
+                continue
+        if pending and pending_sizes:
+            pending_size = sum(pending_sizes)
             empty_quarantine = QPushButton(
                 f"Delete quarantined files permanently — "
-                f"{_count(len(pending), 'file')} ({_size_text(pending_size)})"
+                f"{_count(len(pending_sizes), 'file')} ({_size_text(pending_size)})"
             )
             apply_button_role(empty_quarantine, "danger_ghost")
             empty_quarantine.clicked.connect(
@@ -4029,21 +4339,80 @@ class ActionsDialog(QDialog):
         self.accept()
         self.main_window.tabs.setCurrentWidget(self.main_window._result_container)
 
+    def closeEvent(self, event: Any) -> None:
+        if self._action_worker is not None and self._action_worker.isRunning():
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def _run_action(
+        self,
+        label: str,
+        work: Callable[[], Any],
+        on_success: Callable[[Any], None],
+        progress: str,
+    ) -> None:
+        if self._action_worker is not None and self._action_worker.isRunning():
+            return
+        self.setEnabled(False)
+        self.setWindowTitle(f"{label} — {progress}…")
+        worker = _ActionWorker(work, self)
+        self._action_worker = worker
+
+        def finish() -> None:
+            self._action_worker = None
+            self.setEnabled(True)
+            self.setWindowTitle("Actions for marked files")
+
+        def succeeded(result: Any) -> None:
+            finish()
+            on_success(result)
+
+        def failed(message: str) -> None:
+            finish()
+            QMessageBox.warning(self, f"{label} failed", message)
+
+        worker.succeeded.connect(succeeded)
+        worker.failed.connect(failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
     def _move(self, plan: Any) -> None:
         dest = QFileDialog.getExistingDirectory(
-            self, "Move marked files to…", self._last_move_dir or ""
+            self,
+            "Move marked files to…",
+            _picker_start_directory(self._last_move_dir or self.main_window._last_picker_dir),
         )
         if not dest:
             return
         self._last_move_dir = dest
-        result = self.service.move_files(plan, Path(dest), self.main_window.scan_id)
-        QMessageBox.information(
-            self,
-            "Move complete",
-            f"Moved: {result['moved']}\nFailed: {result['failed']}\nSkipped: {result['skipped']}",
-        )
-        self.main_window.reload_data()
-        self._rebuild()
+        self.main_window._last_picker_dir = dest
+        scan_id = self.main_window.scan_id
+        protected = self.main_window.config.actions.protected_paths
+        db_path = self.main_window.repository.db_path
+
+        def work() -> dict[str, Any]:
+            repository = DatabaseRepository(db_path)
+            try:
+                service = ActionService(repository, protected)
+                return service.move_files(plan, Path(dest), scan_id)
+            finally:
+                repository.close()
+
+        def done(result: dict[str, Any]) -> None:
+            names = [Path(removal.path).name for removal in plan.removals]
+            _completion_message(
+                self,
+                "Move complete",
+                f"Moved {result['moved']} of {_count(len(plan.removals), 'file')}",
+                f"Destination: {dest}\nFailed: {result['failed']}\n"
+                f"Skipped: {result['skipped']}",
+                "Moved files:\n" + "\n".join(names) if names else "",
+            )
+            self.main_window.reload_data()
+            self._rebuild()
+
+        self._run_action("Move", work, done, "moving files")
 
     def _delete(self, plan: Any) -> None:
         lost_sets = self.main_window.fully_removed_sets({str(r.path) for r in plan.removals})
@@ -4053,53 +4422,94 @@ class ActionsDialog(QDialog):
             if lost_sets
             else ""
         )
-        answer = QMessageBox.warning(
+        if not _destructive_confirm(
             self,
             "Delete marked files",
-            f"Delete {_count(len(plan.removals), 'file')} ({_size_text(plan.total_bytes)})?"
-            f"{lost}\n\n"
+            f"Delete {_count(len(plan.removals), 'file')} ({_size_text(plan.total_bytes)})?{lost}",
+            "Delete",
             "They go to the Recycle Bin where possible; files the bin "
             "refuses move to quarantine and stay restorable.",
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel,
-        )
-        if answer != QMessageBox.StandardButton.Ok:
+        ):
             return
-        result = self.service.delete_files(plan, self.main_window.scan_id)
-        QMessageBox.information(
-            self,
-            "Delete complete",
-            f"Recycled: {result['trashed']}\nMoved to quarantine: "
-            f"{result['quarantined']}\nFailed: {result['failed']}\n"
-            f"Skipped: {result['skipped']}",
-        )
-        self.main_window.reload_data()
-        self._rebuild()
+        scan_id = self.main_window.scan_id
+        protected = self.main_window.config.actions.protected_paths
+        db_path = self.main_window.repository.db_path
+
+        def work() -> dict[str, Any]:
+            repository = DatabaseRepository(db_path)
+            try:
+                service = ActionService(repository, protected)
+                return service.delete_files(plan, scan_id)
+            finally:
+                repository.close()
+
+        def done(result: dict[str, Any]) -> None:
+            _completion_message(
+                self,
+                "Delete complete",
+                f"Deleted {result['trashed'] + result['quarantined']} of "
+                f"{_count(len(plan.removals), 'file')}",
+                f"Recycled: {result['trashed']}\nMoved to quarantine: "
+                f"{result['quarantined']}\nFailed: {result['failed']}\n"
+                f"Skipped: {result['skipped']}",
+                "Files:\n" + "\n".join(Path(r.path).name for r in plan.removals),
+            )
+            self.main_window.reload_data()
+            self._rebuild()
+
+        self._run_action("Delete", work, done, "deleting files")
 
     def _restore(self, action_id: int) -> None:
-        if not self.service.restore_action(action_id):
-            QMessageBox.warning(self, "Restore failed", "Could not restore this file.")
-        self.main_window.reload_data()
-        self._rebuild()
+        protected = self.main_window.config.actions.protected_paths
+        db_path = self.main_window.repository.db_path
+
+        def work() -> bool:
+            repository = DatabaseRepository(db_path)
+            try:
+                service = ActionService(repository, protected)
+                return service.restore_action(action_id)
+            finally:
+                repository.close()
+
+        def done(restored: bool) -> None:
+            if not restored:
+                QMessageBox.warning(self, "Restore failed", "Could not restore this file.")
+            self.main_window.reload_data()
+            self._rebuild()
+
+        self._run_action("Restore", work, done, "restoring file")
 
     def _empty_quarantine(self, count: int, size: int) -> None:
-        answer = QMessageBox.warning(
+        if not _destructive_confirm(
             self,
             "Delete permanently",
-            f"Permanently delete {_count(count, 'file')} ({_size_text(size)}) from quarantine?\n\n"
+            f"Permanently delete {_count(count, 'file')} ({_size_text(size)}) from quarantine?",
+            "Delete permanently",
             "This cannot be undone.",
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel,
-        )
-        if answer != QMessageBox.StandardButton.Ok:
+        ):
             return
-        result = self.service.empty_quarantine()
-        QMessageBox.information(
-            self,
-            "Quarantine emptied",
-            f"Deleted: {result['deleted']}\nFailed: {result['failed']}",
-        )
-        self._rebuild()
+        protected = self.main_window.config.actions.protected_paths
+        db_path = self.main_window.repository.db_path
+
+        def work() -> dict[str, Any]:
+            repository = DatabaseRepository(db_path)
+            try:
+                service = ActionService(repository, protected)
+                return service.empty_quarantine()
+            finally:
+                repository.close()
+
+        def done(result: dict[str, Any]) -> None:
+            _completion_message(
+                self,
+                "Quarantine emptied",
+                "Quarantine emptied",
+                f"Deleted: {result['deleted']}\nFailed: {result['failed']}",
+            )
+            self.main_window.reload_data()
+            self._rebuild()
+
+        self._run_action("Empty quarantine", work, done, "deleting quarantined files")
 
 
 class HiddenPairsDialog(QDialog):
@@ -4142,7 +4552,11 @@ class HiddenPairsDialog(QDialog):
         self._filter.setPlaceholderText("Filter hidden matches")
         self._filter.setAccessibleName("Filter hidden matches")
         self._filter.setClearButtonEnabled(True)
-        self._filter.setMaximumWidth(340)
+        hidden_filter_advance = self._filter.fontMetrics().horizontalAdvance(
+            "Filter hidden matches"
+        )
+        self._filter.setMinimumWidth(hidden_filter_advance + 32)
+        self._filter.setMaximumWidth(max(340, hidden_filter_advance + 44))
         self._filter.textChanged.connect(self._apply_filter)
         filter_row.addWidget(self._filter)
         self._reason_filter = QComboBox()
@@ -4175,6 +4589,13 @@ class HiddenPairsDialog(QDialog):
         self._hint.setFont(font_px(12, 400))
         self._hint.setStyleSheet(f"color:{token('text_muted')}")
         outer.addWidget(self._hint)
+        self._empty_state = EmptyState(
+            "eye",
+            "No hidden matches",
+            "Matches you hide in Results appear here.",
+        )
+        self._empty_state.hide()
+        outer.addWidget(self._empty_state, 1)
         # A real table renders ~1,500 rows instantly where stacked row
         # widgets made the dialog sluggish to open — and filters for free.
         # The two-line cells are delegates, not widgets, for the same reason.
@@ -4223,7 +4644,7 @@ class HiddenPairsDialog(QDialog):
         actions.addWidget(self._undo_shown)
         actions.addStretch(1)
         close = QPushButton("Close")
-        apply_button_role(close, "ghost")
+        apply_button_role(close, "secondary")
         close.clicked.connect(self.accept)
         actions.addWidget(close)
         outer.addLayout(actions)
@@ -4349,16 +4770,21 @@ class HiddenPairsDialog(QDialog):
             self._filter_count.setText(f"{shown:,} shown" if total else "")
         if getattr(self, "_hint", None) is not None:
             if not total:
-                self._hint.setText("No hidden matches — matches you hide in Results appear here.")
-            elif not shown:
-                self._hint.setText("No matches.")
-            else:
                 self._hint.setText("")
-            self._hint.setVisible(bool(self._hint.text()))
-            # An empty table with only its headers reads as a loading screen
-            self.table.setVisible(total > 0)
-            self._filter.setVisible(total > 0)
-            self._reason_filter.setVisible(total > 0)
+                self._hint.setVisible(False)
+                self.table.setVisible(False)
+                self._filter.setVisible(False)
+                self._reason_filter.setVisible(False)
+                self._filter_count.setVisible(False)
+                self._empty_state.setVisible(True)
+            else:
+                self._empty_state.setVisible(False)
+                self.table.setVisible(True)
+                self._filter.setVisible(True)
+                self._reason_filter.setVisible(True)
+                self._filter_count.setVisible(True)
+                self._hint.setText("" if shown else "No matches.")
+                self._hint.setVisible(bool(self._hint.text()))
         self._update_bulk_buttons()
 
     def _visible_items(self) -> list[dict[str, Any]]:
@@ -4379,14 +4805,14 @@ class HiddenPairsDialog(QDialog):
         selected = len(self._selected_rows())
         self._undo_selected.setEnabled(selected > 0)
         self._undo_selected.setText(
-            f"Show {_count(selected, 'match')}" if selected else "Show selected"
+            f"Show {_count(selected, 'match', 'matches')}" if selected else "Show selected"
         )
         shown = len(self._visible_items())
         self._undo_shown.setEnabled(shown > 0)
         # "Show all 1 match…" reads as a choice; "Show all 1 matches…" reads
         # as a bug, and this dialog can hold exactly one row
         self._undo_shown.setText(
-            f"Show all {_count(shown, 'match')}…" if shown else "Show all…"
+            f"Show all {_count(shown, 'match', 'matches')}…" if shown else "Show all…"
         )
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
@@ -4459,7 +4885,7 @@ class HiddenPairsDialog(QDialog):
         answer = QMessageBox.question(
             self,
             "Show all shown",
-            f"Show {_count(len(items), 'match')} again?\n\n"
+            f"Show {_count(len(items), 'match', 'matches')} again?\n\n"
             "They will be reported again by the next scan of these folders.",
         )
         if answer == QMessageBox.StandardButton.Yes:
@@ -4471,18 +4897,31 @@ class HiddenPairsDialog(QDialog):
         repo = mw.repository
         withdrawn: list[tuple[str, str, tuple[str, str] | None]] = []
         done: list[dict[str, Any]] = []
-        for item in items:
-            # Only pairs remain — groups were removed from the model
-            if item["kind"] != "pair":
-                continue
-            key_a, key_b = item["key_a"], item["key_b"]
-            # What each dismissal implied has to be read before the row goes:
-            # afterwards nothing ties those paths to those contents
-            content = mw.content_pair_for_paths(key_a, key_b)
-            repo.undismiss_pair(key_a, key_b)
-            withdrawn.append((key_a, key_b, content))
-            done.append(item)
-        repo.commit()
+        try:
+            for item in items:
+                # Only pairs remain — groups were removed from the model
+                if item["kind"] != "pair":
+                    continue
+                key_a, key_b = item["key_a"], item["key_b"]
+                # What each dismissal implied has to be read before the row goes:
+                # afterwards nothing ties those paths to those contents
+                content = mw.content_pair_for_paths(key_a, key_b)
+                repo.undismiss_pair(key_a, key_b)
+                withdrawn.append((key_a, key_b, content))
+                done.append(item)
+            repo.commit()
+        except sqlite3.OperationalError as exc:
+            # Without this the write failed silently and the buttons looked
+            # dead while a scan held the database lock.
+            repo.rollback()
+            logger.warning("Could not restore hidden matches: %s", exc)
+            QMessageBox.warning(
+                self,
+                "Could not show matches",
+                "The database is busy. A scan may be saving its progress.\n\n"
+                "Wait a moment and try again.",
+            )
+            return
         # Every row is deleted before any content pair is withdrawn, so two
         # dismissals of the same contents both count as gone
         mw.withdraw_dismissals(withdrawn)
@@ -4660,6 +5099,8 @@ class MainWindow(QMainWindow):
         self._result_compact = False
         self._review_compact = False
         self._pair_header_bars: list[TwoRowBar] = []
+        self._pair_headers: list[QLabel] = []
+        self._last_hide: tuple[str, str, tuple[str, str] | None] | None = None
         self._review_toolbar_bar: TwoRowBar | None = None
         self._result_filter_timer = QTimer(self)
         self._result_filter_timer.setSingleShot(True)
@@ -4677,6 +5118,7 @@ class MainWindow(QMainWindow):
         # subset the filters allow.
         self._scan_log_records: list[_LogEntry] = []
         self._log_rendered: list[_LogEntry] = []
+        self._last_picker_dir: str | None = None
         self._log_matching = 0
         self._phase_log: dict[str, Any] | None = None
         self._scan_started = 0.0
@@ -4697,6 +5139,8 @@ class MainWindow(QMainWindow):
         # Set once the window is closing: handlers that would rebuild pages
         # or emit into deleted widgets return early
         self._closing = False
+        self._video_tool_health: VideoToolHealth | None = None
+        self._tool_dialog: VideoToolSetupDialog | None = None
         # The name on the bar's second line, and when it last changed: see
         # _CURRENT_NAME_SECONDS for why it is not repainted on every event
         self._current_file_text = ""
@@ -4826,6 +5270,7 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(0)  # land on the Scan home tab
         self.reload_data(defer=defer_review)
         self._sync_scan_controls()
+        QTimer.singleShot(0, self._initial_video_tool_check)
 
     def _export_report(self) -> None:
         if not self.scan_id:
@@ -4864,6 +5309,7 @@ class MainWindow(QMainWindow):
     def _show_actions_dialog(self) -> None:
         dialog = ActionsDialog(self)
         dialog.exec()
+        _release_dialog(dialog)
 
     def _pair_in_view(self) -> dict[str, Any] | None:
         """The pair whose frame is at the top of the visible review area.
@@ -4908,11 +5354,17 @@ class MainWindow(QMainWindow):
         # The dialog applies sort + hide-decided on top — open it only
         # when pairs actually remain
         if dialog.pairs:
+            # Window-modal rather than application-modal: the frame overlay
+            # is its own top-level window above this dialog, and an
+            # application-modal dialog keeps it from taking focus.
+            dialog.setWindowModality(Qt.WindowModality.WindowModal)
             dialog.exec()
+        _release_dialog(dialog)
 
     def _show_hidden_pairs_dialog(self) -> None:
         dialog = HiddenPairsDialog(self)
         dialog.exec()
+        _release_dialog(dialog)
         self.reload_data()
 
     # ----- data loading -------------------------------------------------
@@ -4951,8 +5403,7 @@ class MainWindow(QMainWindow):
         dismissed_items = self.repository.get_dismissed_items()
         self.dismissed = {(item["key_a"], item["key_b"]) for item in dismissed_items}
         self.dismiss_reasons = {
-            (item["key_a"], item["key_b"]): item.get("reason")
-            for item in dismissed_items
+            (item["key_a"], item["key_b"]): item.get("reason") for item in dismissed_items
         }
         self._update_tools_counts()
         # The same decisions seen through content instead of paths: a pair
@@ -5039,8 +5490,7 @@ class MainWindow(QMainWindow):
         dismissed_items = self.repository.get_dismissed_items()
         self.dismissed = {(item["key_a"], item["key_b"]) for item in dismissed_items}
         self.dismiss_reasons = {
-            (item["key_a"], item["key_b"]): item.get("reason")
-            for item in dismissed_items
+            (item["key_a"], item["key_b"]): item.get("reason") for item in dismissed_items
         }
         # Content keys are only worth reading when some dismissal was made
         # for contents these files might be copies of
@@ -5211,14 +5661,10 @@ class MainWindow(QMainWindow):
         """
         a = comparison["file_a_id"]
         b = comparison["file_b_id"]
-        key = _pair_key(
-            self.files[a]["normalized_path_key"], self.files[b]["normalized_path_key"]
-        )
+        key = _pair_key(self.files[a]["normalized_path_key"], self.files[b]["normalized_path_key"])
         return self.dismiss_reasons.get(key)
 
-    def note_pair_dismissed(
-        self, comparison: dict[str, Any], *, reason: str | None = None
-    ) -> None:
+    def note_pair_dismissed(self, comparison: dict[str, Any], *, reason: str | None = None) -> None:
         """Record a just-written dismissal in the in-memory hidden sets.
 
         The database is the record; these sets only have to agree with it
@@ -5229,9 +5675,7 @@ class MainWindow(QMainWindow):
         """
         a = comparison["file_a_id"]
         b = comparison["file_b_id"]
-        key = _pair_key(
-            self.files[a]["normalized_path_key"], self.files[b]["normalized_path_key"]
-        )
+        key = _pair_key(self.files[a]["normalized_path_key"], self.files[b]["normalized_path_key"])
         self.dismissed.add(key)
         self.dismiss_reasons[key] = reason
         content = self._content_pair_of(a, b, refresh=True)
@@ -5285,7 +5729,7 @@ class MainWindow(QMainWindow):
             self.reload_dismissals()
             return
         for key_a, key_b, content in withdrawn:
-            key = tuple(sorted((key_a, key_b)))
+            key: tuple[str, str] = (key_a, key_b) if key_a <= key_b else (key_b, key_a)
             self.dismissed.discard(key)
             self.dismiss_reasons.pop(key, None)
             if content is not None and not self.repository.content_pair_still_dismissed(*content):
@@ -5316,8 +5760,7 @@ class MainWindow(QMainWindow):
         missing = [
             fid
             for fid in self._pair_file_ids(pairs)
-            if self.files.get(fid) is not None
-            and self._sheet_missing(self.files[fid])
+            if self.files.get(fid) is not None and self._sheet_missing(self.files[fid])
         ]
         if missing:
             # First visit after a restart (or a cold cache): draw the page
@@ -5390,9 +5833,11 @@ class MainWindow(QMainWindow):
         sort_key = getattr(self, "_result_sort", "match")
         if sort_key == "size":
             pairs.sort(
-                key=lambda c: -(
-                    self.files[c["file_a_id"]].get("size", 0)
-                    + self.files[c["file_b_id"]].get("size", 0)
+                key=lambda c: (
+                    -(
+                        self.files[c["file_a_id"]].get("size", 0)
+                        + self.files[c["file_b_id"]].get("size", 0)
+                    )
                 )
             )
         elif sort_key == "savings":
@@ -5400,9 +5845,11 @@ class MainWindow(QMainWindow):
             # removing the redundant side would free if the better copy is
             # the larger one. Sets already handle whole-library savings.
             pairs.sort(
-                key=lambda c: -min(
-                    self.files[c["file_a_id"]].get("size", 0),
-                    self.files[c["file_b_id"]].get("size", 0),
+                key=lambda c: (
+                    -min(
+                        self.files[c["file_a_id"]].get("size", 0),
+                        self.files[c["file_b_id"]].get("size", 0),
+                    )
                 )
             )
         return pairs
@@ -5422,8 +5869,7 @@ class MainWindow(QMainWindow):
             missing = [
                 fid
                 for fid in self._pair_file_ids(pairs)
-                if self.files.get(fid) is not None
-                and self._sheet_missing(self.files[fid])
+                if self.files.get(fid) is not None and self._sheet_missing(self.files[fid])
             ]
             if missing:
                 # Keep the current page visible; replace it only when the
@@ -5439,10 +5885,13 @@ class MainWindow(QMainWindow):
         self._pair_headers = []
         self._pair_header_bars = []
         self._last_hide = None
+        toast = getattr(self, "_review_toast", None)
+        if toast is not None:
+            toast.hide_toast()
         self.cards = {}
         if not all_pairs:
             layout.addWidget(self._empty_result_hint())
-        self._load_probes_for_pairs(pairs)
+        self._load_probes_for_pairs(all_pairs)
         self._add_pair_boxes(layout, pairs)
         self._add_show_more(layout, len(all_pairs), len(pairs))
         layout.addStretch(1)
@@ -5462,8 +5911,9 @@ class MainWindow(QMainWindow):
         """Rank the two files of a single pair.
 
         Returns the recommended keeper's file id, per-file reasons for the
-        copy that lost, and — when the ranking cannot separate the copies —
-        a label to show on both cards instead of naming a keeper.
+        removal candidate, and — when the ranking cannot separate the copies —
+        a label to show on both cards instead of naming a keeper. Cards present
+        the non-keeper as the copy recommended for removal.
 
         Ranking uses the same keeper key as the rest of the app, so advice
         stays consistent with the metric chips. A key that ties element for
@@ -5508,9 +5958,9 @@ class MainWindow(QMainWindow):
                 widget.deleteLater()
 
         self._pair_boxes = []
-        self._pair_headers: list[QLabel] = []
+        self._pair_headers = []
         self._pair_header_bars = []
-        self._last_hide: tuple[str, str, tuple[str, str] | None] | None = None
+        self._last_hide = None
         # Card instances are rebuilt below — dead wrappers would raise
         # RuntimeError in sheet/decision updates and kill the whole
         # signal loop for their file id
@@ -5533,7 +5983,7 @@ class MainWindow(QMainWindow):
         pairs = all_pairs[: self._result_render_limit]
         if not all_pairs:
             layout.addWidget(self._empty_result_hint())
-        self._load_probes_for_pairs(pairs)
+        self._load_probes_for_pairs(all_pairs)
         self._add_pair_boxes(layout, pairs)
         self._add_show_more(layout, len(all_pairs), len(pairs))
         layout.addStretch(1)
@@ -5547,12 +5997,8 @@ class MainWindow(QMainWindow):
         # A scrollbar that appears when a filter shortens the list changes the
         # viewport width, which changes every card's height and can make the
         # list visibly jump. Keep its lane reserved.
-        scroll.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOn
-        )
-        scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(container)
         self._result_scroll = scroll
         # Toolbar above the scroll area holds review actions
@@ -5685,7 +6131,7 @@ class MainWindow(QMainWindow):
         self._compare_button = QPushButton("Compare pairs")
         self._compare_button.setToolTip(
             "Side-by-side triage — arrow keys to move, 1/2 hide the pair, "
-            "F/R mark the left/right copy"
+            "F/G toggle the left/right removal mark"
         )
         self._compare_button.clicked.connect(self._show_compare)
         apply_button_role(self._compare_button, "secondary")
@@ -5756,7 +6202,7 @@ class MainWindow(QMainWindow):
         undo_shortcut.activated.connect(self._undo_last_hide)
         self._undo_shortcut = undo_shortcut
         self._update_quarantine_button()
-        self._update_savings(pairs)
+        self._update_savings(all_pairs)
         self._update_review_progress()
         self._update_results_tab_text()
         scroll.verticalScrollBar().valueChanged.connect(lambda _v: self._sheet_sweep.start())
@@ -5811,7 +6257,7 @@ class MainWindow(QMainWindow):
                 title = (
                     "1 match is hidden"
                     if hidden == 1
-                    else f"All {_count(hidden, 'match')} are hidden"
+                    else f"All {_count(hidden, 'match', 'matches')} are hidden"
                 )
             state = EmptyState(
                 "magnifier",
@@ -5821,15 +6267,47 @@ class MainWindow(QMainWindow):
             state.add_action("Go to Scan", "primary", self._go_to_scan)
             state.add_action("Review hidden matches", "secondary", self._show_hidden_pairs_dialog)
             return state
-        visible = self._visible_pairs()
-        body = (
-            f"All {_count(len(visible), 'pair')} are hidden by the current filters. "
-            "Show reviewed pairs to bring them back."
-        )
-        state = EmptyState("magnifier", "No pairs shown", body)
-        state.add_action("Show reviewed pairs", "secondary", self._show_all_pairs)
+        path_active = bool(self._result_path_filter.strip())
+        range_active = self._result_min_match > 0 or self._result_max_match < 100
+        if self._result_hide_decided and not path_active and not range_active:
+            body = (
+                f"Hide reviewed hides all {_count(len(self.all_pairs), 'pair')}. "
+                "Show reviewed pairs to bring them back."
+            )
+            state = EmptyState("magnifier", "No pairs shown", body)
+            state.add_action("Show reviewed pairs", "secondary", self._show_all_pairs)
+        else:
+            body = (
+                f"Clear the path, match range, and Hide reviewed settings to show "
+                f"all {_count(len(self.all_pairs), 'pair')}."
+            )
+            state = EmptyState("magnifier", "No pairs match the current filters", body)
+            state.add_action("Clear filters", "primary", self._clear_result_filters)
         state.add_action("Go to Scan", "ghost", self._go_to_scan)
         return state
+
+    def _clear_result_filters(self) -> None:
+        """Reset the path, match range, and Hide reviewed controls in one step."""
+        self._min_match_spin.blockSignals(True)
+        self._max_match_spin.blockSignals(True)
+        self._path_filter.blockSignals(True)
+        self._hide_decided_box.blockSignals(True)
+        try:
+            self._max_match_spin.setValue(100)
+            self._min_match_spin.setValue(0)
+            self._path_filter.clear()
+            self._hide_decided_box.setChecked(False)
+        finally:
+            self._min_match_spin.blockSignals(False)
+            self._max_match_spin.blockSignals(False)
+            self._path_filter.blockSignals(False)
+            self._hide_decided_box.blockSignals(False)
+        self._result_path_filter = ""
+        self._result_min_match = 0
+        self._result_max_match = 100
+        self._result_hide_decided = False
+        self._result_render_limit = RESULT_PAGE_SIZE
+        self._refresh_result_pairs()
 
     def _go_to_scan(self) -> None:
         self.tabs.setCurrentWidget(self._scan_tab)
@@ -5886,18 +6364,14 @@ class MainWindow(QMainWindow):
                 seen.add(fid)
                 file_row = self.files.get(fid)
                 if file_row is not None:
-                    self.sheet_loader.request(
-                        file_row, self._duration(fid), priority=2
-                    )
+                    self.sheet_loader.request(file_row, self._duration(fid), priority=2)
         return {
             path
             for path, (file_id, _deadline, _seq, _priority) in self.sheet_loader.pending.items()
             if file_id in seen
         }
 
-    def _pair_file_ids(
-        self, comparisons: Sequence[dict[str, Any]]
-    ) -> list[int]:
+    def _pair_file_ids(self, comparisons: Sequence[dict[str, Any]]) -> list[int]:
         """Unique file ids in a page, in first-seen order."""
         ids: list[int] = []
         seen: set[int] = set()
@@ -5922,13 +6396,9 @@ class MainWindow(QMainWindow):
         )
         return not cooling_down
 
-    def _prefetch_next_page(
-        self, all_pairs: Sequence[dict[str, Any]], rendered: int
-    ) -> None:
+    def _prefetch_next_page(self, all_pairs: Sequence[dict[str, Any]], rendered: int) -> None:
         """Warm the next page while the current one is being reviewed."""
-        if getattr(self, "_rendering_previews", False) or getattr(
-            self, "_scan_active", False
-        ):
+        if getattr(self, "_rendering_previews", False) or getattr(self, "_scan_active", False):
             # A scan or its first-page preview batch owns the renderer;
             # feeding more background work would only delay it.
             return
@@ -5939,9 +6409,7 @@ class MainWindow(QMainWindow):
         for fid in self._pair_file_ids(next_pairs):
             file_row = self.files.get(fid)
             if file_row is not None:
-                self.sheet_loader.request(
-                    file_row, self._duration(fid), priority=2
-                )
+                self.sheet_loader.request(file_row, self._duration(fid), priority=2)
 
     def _cancel_page_gate(self) -> None:
         """Drop a pending page append; its page is being replaced."""
@@ -5950,9 +6418,7 @@ class MainWindow(QMainWindow):
         self._page_gate_callback = None
         self._show_more_button = None
 
-    def _run_page_gate(
-        self, generation: int, callback: Callable[[], None]
-    ) -> None:
+    def _run_page_gate(self, generation: int, callback: Callable[[], None]) -> None:
         if generation == self._page_gate_generation:
             self._reset_status_message()
             callback()
@@ -5966,9 +6432,7 @@ class MainWindow(QMainWindow):
         # rebuild runs; rebuilding inside the signal would delete the card
         # whose handler is still on the stack.
         generation = self._page_gate_generation
-        QTimer.singleShot(
-            0, lambda: self._run_page_gate(generation, callback)
-        )
+        QTimer.singleShot(0, lambda: self._run_page_gate(generation, callback))
 
     def _resolve_page_gate(self, file_id: int) -> None:
         if file_id not in self._page_gate_ids:
@@ -5977,9 +6441,7 @@ class MainWindow(QMainWindow):
         if not self._page_gate_ids:
             self._schedule_page_gate()
 
-    def _start_page_gate(
-        self, file_ids: Sequence[int], callback: Callable[[], None]
-    ) -> None:
+    def _start_page_gate(self, file_ids: Sequence[int], callback: Callable[[], None]) -> None:
         """Hold a page append until every one of its sheets is resolved."""
         self._page_gate_generation += 1
         valid_ids = [fid for fid in file_ids if self.files.get(fid) is not None]
@@ -5990,9 +6452,7 @@ class MainWindow(QMainWindow):
         for fid in valid_ids:
             file_row = self.files.get(fid)
             if file_row is not None:
-                self.sheet_loader.request(
-                    file_row, self._duration(fid), priority=0
-                )
+                self.sheet_loader.request(file_row, self._duration(fid), priority=0)
         if not self._page_gate_ids:
             self._schedule_page_gate()
 
@@ -6016,6 +6476,8 @@ class MainWindow(QMainWindow):
     def _on_result_view_changed(self) -> None:
         self._result_sort = self._sort_combo.currentData()
         self._result_hide_decided = self._hide_decided_box.isChecked()
+        # A new sort or hide-reviewed view starts at the first page again.
+        self._result_render_limit = RESULT_PAGE_SIZE
         self._refresh_result_pairs()
 
     def _on_result_filter_changed(self) -> None:
@@ -6037,17 +6499,18 @@ class MainWindow(QMainWindow):
         change in place; their sheets are already loaded and stay loaded.
         """
         self._result_compact = bool(enabled)
-        page = (
-            self._pair_list_layout.parentWidget()
-            if hasattr(self, "_pair_list_layout")
-            else None
-        )
+        page = self._pair_list_layout.parentWidget() if hasattr(self, "_pair_list_layout") else None
         if page is not None:
             page.setUpdatesEnabled(False)
         try:
             for cards in getattr(self, "cards", {}).values():
-                for card in cards:
-                    card.set_compact(enabled)
+                for card in list(cards):
+                    try:
+                        card.set_compact(enabled)
+                    except RuntimeError:
+                        # A hidden pair's cards were deleted; drop the stale
+                        # wrapper instead of failing the whole toggle.
+                        cards.remove(card)
         finally:
             if page is not None:
                 page.setUpdatesEnabled(True)
@@ -6080,9 +6543,7 @@ class MainWindow(QMainWindow):
         label.setStyleSheet(f"color:{token('text_muted')}")
         row_layout.addWidget(label)
         row_layout.addStretch(1)
-        button = QPushButton(
-            f"Show {min(RESULT_PAGE_SIZE, total - rendered):,} more"
-        )
+        button = QPushButton(f"Show {min(RESULT_PAGE_SIZE, total - rendered):,} more")
         apply_button_role(button, "secondary")
         button.clicked.connect(self._show_more_pairs)
         row_layout.addWidget(button)
@@ -6093,19 +6554,14 @@ class MainWindow(QMainWindow):
         self._result_render_limit += RESULT_PAGE_SIZE
         self._refresh_result_pairs()
         if scroll is not None:
-            QTimer.singleShot(
-                0, lambda: scroll.verticalScrollBar().setValue(value)
-            )
+            QTimer.singleShot(0, lambda: scroll.verticalScrollBar().setValue(value))
 
     def _show_more_pairs(self) -> None:
         scroll = getattr(self, "_result_scroll", None)
         value = scroll.verticalScrollBar().value() if scroll is not None else 0
         all_pairs = self._sorted_shown_pairs()
         next_pairs = list(
-            all_pairs[
-                self._result_render_limit : self._result_render_limit
-                + RESULT_PAGE_SIZE
-            ]
+            all_pairs[self._result_render_limit : self._result_render_limit + RESULT_PAGE_SIZE]
         )
         if not next_pairs:
             return
@@ -6123,9 +6579,7 @@ class MainWindow(QMainWindow):
             if self._show_more_button is not None:
                 self._show_more_button.setText("Preparing previews…")
                 self._show_more_button.setEnabled(False)
-            self._start_page_gate(
-                missing, lambda: self._append_show_more(scroll, value)
-            )
+            self._start_page_gate(missing, lambda: self._append_show_more(scroll, value))
             return
         self._append_show_more(scroll, value)
 
@@ -6321,6 +6775,10 @@ class MainWindow(QMainWindow):
         has_shown = bool(self._pair_boxes)
         self._sort_combo.setEnabled(has_pairs)
         self._hide_decided_box.setEnabled(has_pairs)
+        self._min_match_spin.setEnabled(has_pairs)
+        self._max_match_spin.setEnabled(has_pairs)
+        self._path_filter.setEnabled(has_pairs)
+        self._compact_box.setEnabled(has_pairs)
         self._compare_button.setEnabled(has_shown)
         self._dismiss_all_action.setEnabled(has_shown)
         matching = len(self._shown_pairs())
@@ -6364,13 +6822,16 @@ class MainWindow(QMainWindow):
         return " · ".join(parts)
 
     def _show_pair_details(self, comparison: dict[str, Any]) -> None:
-        PairDetailsDialog(self, comparison, self).exec()
+        details = PairDetailsDialog(self, comparison, self)
+        details.exec()
+        _release_dialog(details)
 
     def _open_pair_frame(
         self,
         comparison: dict[str, Any],
         timestamp: float,
-        parent: QWidget | None = None,
+        host: QWidget | None = None,
+        cover: QWidget | None = None,
     ) -> None:
         """Open the clicked moment at full size for both files in a pair."""
         file_a = self.files.get(comparison["file_a_id"])
@@ -6378,11 +6839,12 @@ class MainWindow(QMainWindow):
         if not file_a or not file_b:
             return
         overlay = FrameOverlay(
-            parent or self,
+            host or self,
             Path(file_a["original_path"]),
             Path(file_b["original_path"]),
             timestamp,
             self.config.matching.ffmpeg_path,
+            cover=cover,
         )
         overlay.show()
         overlay.raise_()
@@ -6517,15 +6979,13 @@ class MainWindow(QMainWindow):
                     f,
                     probe,
                     peers,
-                    f["id"] == keeper_id,
+                    keeper_id is not None and f["id"] != keeper_id,
                     reasons.get(f["id"], []),
                     tie_label,
                     compact=getattr(self, "_result_compact", False),
                 )
                 card.frame_requested.connect(
-                    lambda timestamp, comparison=c: self._open_pair_frame(
-                        comparison, timestamp
-                    )
+                    lambda timestamp, comparison=c: self._open_pair_frame(comparison, timestamp)
                 )
                 self.cards.setdefault(f["id"], []).append(card)
                 grid.add_card(card)
@@ -6564,11 +7024,24 @@ class MainWindow(QMainWindow):
         self.note_pair_dismissed(comparison, reason=reason)
         self._last_hide = (key[0], key[1], content)
         self.all_pairs.remove(comparison)
+        # The hidden pair's cards are about to be destroyed; drop them from
+        # the per-file registry so sheet/decision updates and compact toggles
+        # do not touch deleted wrappers.
+        for card in box.findChildren(FileCard):
+            raw_fid = card.file_row.get("id")
+            if raw_fid is None:
+                continue
+            card_fid = int(raw_fid)
+            card_list = self.cards.get(card_fid)
+            if card_list and card in card_list:
+                card_list.remove(card)
+                if not card_list:
+                    self.cards.pop(card_fid, None)
         self._pair_boxes.remove(box)
         with contextlib.suppress(ValueError, AttributeError):
             self._pair_headers.remove(box.header_label)
         box.hide()
-        box.deleteLater()
+        _release_dialog(box)
         # The hidden pair is not hidden by a filter, it is gone. Counting it
         # as hidden made the section say "1 hidden" for a list nobody was
         # filtering, and the tab kept the old total
@@ -6626,9 +7099,7 @@ class MainWindow(QMainWindow):
             return
         box = QMessageBox(self)
         box.setWindowTitle("Hide all shown")
-        box.setText(
-            f"Hide {_count(len(pairs), 'pair')} from this and every future scan?"
-        )
+        box.setText(f"Hide {_count(len(pairs), 'pair')} from this and every future scan?")
         box.setInformativeText(
             "Choose why they are hidden. Both choices keep the files and can "
             "be undone from Hidden matches."
@@ -6643,7 +7114,9 @@ class MainWindow(QMainWindow):
         elif clicked is false_positive:
             reason = DISMISS_REASON_FALSE_POSITIVE
         else:
+            _release_dialog(box)
             return
+        _release_dialog(box)
         keys = [
             (
                 self.files[c["file_a_id"]]["normalized_path_key"],
@@ -6674,6 +7147,7 @@ class MainWindow(QMainWindow):
         page_layout.setContentsMargins(24, 18, 24, 18)
         page_layout.setSpacing(16)
         content = QWidget()
+        content.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(16)
@@ -6690,6 +7164,40 @@ class MainWindow(QMainWindow):
                 self.scan_now_button,
             )
         )
+
+        self.tool_banner = Card(padding=12, spacing=8)
+        banner_head = QHBoxLayout()
+        banner_head.setSpacing(10)
+        self._tool_banner_badge = Badge("FFmpeg missing", "warning")
+        banner_head.addWidget(self._tool_banner_badge, 0, Qt.AlignmentFlag.AlignTop)
+        self._tool_banner_text = WrappedLabel("")
+        self._tool_banner_text.setFont(font_px(12, 500))
+        self._tool_banner_text.setStyleSheet(f"color:{token('text')}")
+        banner_head.addWidget(self._tool_banner_text, 1)
+        self.tool_banner.body.addLayout(banner_head)
+        banner_actions = QHBoxLayout()
+        banner_actions.setSpacing(8)
+        self._tool_banner_install = QPushButton("Install FFmpeg")
+        apply_button_role(self._tool_banner_install, "primary")
+        self._tool_banner_install.setAccessibleName("Install FFmpeg")
+        self._tool_banner_install.clicked.connect(
+            lambda: self._show_tool_setup_dialog(auto_install=True)
+        )
+        banner_actions.addWidget(self._tool_banner_install)
+        self._tool_banner_locate = QPushButton("Locate FFmpeg…")
+        apply_button_role(self._tool_banner_locate, "secondary")
+        self._tool_banner_locate.setAccessibleName("Locate FFmpeg folder")
+        self._tool_banner_locate.clicked.connect(self._locate_tools_from_notice)
+        banner_actions.addWidget(self._tool_banner_locate)
+        self._tool_banner_download = QPushButton("Download page")
+        apply_button_role(self._tool_banner_download, "secondary")
+        self._tool_banner_download.setAccessibleName("Open FFmpeg download page")
+        self._tool_banner_download.clicked.connect(self._open_ffmpeg_download_page)
+        banner_actions.addWidget(self._tool_banner_download)
+        banner_actions.addStretch(1)
+        self.tool_banner.body.addLayout(banner_actions)
+        self.tool_banner.hide()
+        layout.addWidget(self.tool_banner)
 
         home = QGridLayout()
         home.setSpacing(16)
@@ -6831,6 +7339,7 @@ class MainWindow(QMainWindow):
         self._scan_left_card = left_card
         home.addWidget(left_card, 0, 0)
         home.setColumnStretch(0, 3)
+        left_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
 
         right_card = Card(padding=14, spacing=10)
         right = right_card.body
@@ -7017,9 +7526,7 @@ class MainWindow(QMainWindow):
         self.duration_slider.setValue(round(ratio * 100))
         self.duration_slider.setToolTip("The most the two durations may differ.")
         self.duration_slider.setAccessibleName("Duration difference limit")
-        self.duration_slider.setAccessibleDescription(
-            "The most the two durations may differ"
-        )
+        self.duration_slider.setAccessibleDescription("The most the two durations may differ")
         self.duration_value = _value_label()
         self.duration_value.setFont(font_px(12, 400))
         self.duration_value.setStyleSheet(f"color:{token('text')}")
@@ -7027,9 +7534,7 @@ class MainWindow(QMainWindow):
 
         def _show_duration(value: int) -> None:
             difference = max(0, 100 - value)
-            self.duration_value.setText(
-                "Equal" if difference == 0 else f"Up to {difference}%"
-            )
+            self.duration_value.setText("Equal" if difference == 0 else f"Up to {difference}%")
 
         self.duration_slider.valueChanged.connect(_show_duration)
         self.duration_slider.valueChanged.connect(
@@ -7058,13 +7563,15 @@ class MainWindow(QMainWindow):
 
         right.addStretch(1)
         self._scan_right_card = right_card
+        right_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         home.addWidget(right_card, 0, 1)
         home.setColumnStretch(1, 2)
+        home.setRowStretch(0, 1)
         layout.addLayout(home)
+        home.setRowStretch(0, 1)
         self._update_db_status()
 
-        page_layout.addWidget(content)
-        page_layout.addStretch(1)
+        page_layout.addWidget(content, 1)
         scroll.setWidget(page)
         outer.addWidget(scroll)
 
@@ -7099,7 +7606,7 @@ class MainWindow(QMainWindow):
         # Qt drops the oldest blocks past this — together with the record
         # list this bounds a session-long log without losing the milestones
         self.scan_log.setMaximumBlockCount(_SCAN_LOG_MAX_ROWS)
-        self.scan_log.setPlaceholderText("Nothing logged yet — run a scan to start.")
+        self.scan_log.setPlaceholderText(_LOG_EMPTY_TEXT)
         self.scan_log.setAccessibleName("Scan log")
         self.scan_log.setAccessibleDescription(
             "Click a row that names a file, or press Enter on it, to show it in Explorer"
@@ -7153,7 +7660,10 @@ class MainWindow(QMainWindow):
         A disabled tab cannot be opened, so no card is ever built for a sheet
         that is still rendering. The scan tab carries the preview progress.
         """
-        index = self.tabs.indexOf(getattr(self, "_result_container", None))
+        container = getattr(self, "_result_container", None)
+        if container is None:
+            return
+        index = self.tabs.indexOf(container)
         if index >= 0:
             self.tabs.setTabEnabled(index, enabled)
 
@@ -7333,11 +7843,9 @@ class MainWindow(QMainWindow):
         self._log_filter.setPlaceholderText(placeholder)
         # Cap the box at its placeholder width so it reads as the legend for
         # what it matches, but let it shrink on a narrow window.
-        placeholder_width = (
-            self._log_filter.fontMetrics().horizontalAdvance(placeholder) + 44
-        )
-        self._log_filter.setMinimumWidth(160)
-        self._log_filter.setMaximumWidth(placeholder_width)
+        advance = self._log_filter.fontMetrics().horizontalAdvance(placeholder)
+        self._log_filter.setMinimumWidth(advance + 24)
+        self._log_filter.setMaximumWidth(advance + 44)
         self._log_filter.setAccessibleName("Filter scan log")
         self._log_filter.setAccessibleDescription("Narrows the log by path, phase, or message")
         self._log_filter.setClearButtonEnabled(True)
@@ -7351,18 +7859,20 @@ class MainWindow(QMainWindow):
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(8)
         actions.addStretch(1)
-        copy = QPushButton("Copy log")
-        apply_button_role(copy, "secondary")
-        copy.setToolTip("Copy the lines shown here to the clipboard")
-        copy.clicked.connect(self._copy_log)
-        actions.addWidget(copy)
-        save = QPushButton("Save log…")
-        apply_button_role(save, "secondary")
-        save.setToolTip(
+        self._copy_log_button = QPushButton("Copy log")
+        apply_button_role(self._copy_log_button, "secondary")
+        self._copy_log_button.setToolTip("Copy the lines shown here to the clipboard")
+        self._copy_log_button.setEnabled(False)
+        self._copy_log_button.clicked.connect(self._copy_log)
+        actions.addWidget(self._copy_log_button)
+        self._save_log_button = QPushButton("Save log…")
+        apply_button_role(self._save_log_button, "secondary")
+        self._save_log_button.setToolTip(
             "Save the whole log to a text file — including the lines the filters are hiding"
         )
-        save.clicked.connect(self._save_log)
-        actions.addWidget(save)
+        self._save_log_button.setEnabled(False)
+        self._save_log_button.clicked.connect(self._save_log)
+        actions.addWidget(self._save_log_button)
         bar = TwoRowBar(leading, trailing, spacing=8)
         bar.set_compact(self._review_compact)
         self._log_toolbar_bar = bar
@@ -7423,10 +7933,16 @@ class MainWindow(QMainWindow):
                 sub.flags() & ~Qt.ItemFlag.ItemIsEditable & ~Qt.ItemFlag.ItemIsUserCheckable
             )
             sub.setData(Qt.ItemDataRole.AccessibleTextRole, "Subfolders not applicable")
+            sub.setData(
+                Qt.ItemDataRole.UserRole,
+                Qt.CheckState.Checked.value if recursive else Qt.CheckState.Unchecked.value,
+            )
         else:
             sub = QTableWidgetItem()
             sub.setFlags(sub.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            sub.setCheckState(Qt.CheckState.Checked if recursive else Qt.CheckState.Unchecked)
+            state = Qt.CheckState.Checked if recursive else Qt.CheckState.Unchecked
+            sub.setCheckState(state)
+            sub.setData(Qt.ItemDataRole.UserRole, state.value)
             sub.setData(Qt.ItemDataRole.AccessibleTextRole, "Include subfolders")
         # A check cell has no text to announce; its name says what is
         # checked and the row's folder says which row.
@@ -7510,6 +8026,15 @@ class MainWindow(QMainWindow):
             folder.setForeground(QColor(token("text_muted")) if excluded else QColor(token("text")))
         if sub:
             if excluded:
+                saved = sub.data(Qt.ItemDataRole.UserRole)
+                if saved is None:
+                    current = sub.data(Qt.ItemDataRole.CheckStateRole)
+                    sub.setData(
+                        Qt.ItemDataRole.UserRole,
+                        Qt.CheckState.Checked.value
+                        if current in (Qt.CheckState.Checked, Qt.CheckState.Checked.value)
+                        else Qt.CheckState.Unchecked.value,
+                    )
                 sub.setFlags(sub.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
                 # Clear the role, not just the state: a leftover check state
                 # makes the platform delegate paint a checkbox in the cell.
@@ -7522,13 +8047,21 @@ class MainWindow(QMainWindow):
                 sub.setText("")
                 sub.setData(Qt.ItemDataRole.ForegroundRole, None)
                 sub.setFlags(sub.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                sub.setCheckState(Qt.CheckState.Checked)
+                saved = sub.data(Qt.ItemDataRole.UserRole)
+                restored = (
+                    saved
+                    if saved in (Qt.CheckState.Checked.value, Qt.CheckState.Unchecked.value)
+                    else Qt.CheckState.Checked.value
+                )
+                sub.setCheckState(Qt.CheckState(restored))
                 sub.setData(Qt.ItemDataRole.AccessibleTextRole, "Include subfolders")
 
     def _on_folder_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() == self._COL_KIND:
             # The kind mirrors the Skip cell; its repaint is not a setting
             return
+        if item.column() == self._COL_SUB:
+            item.setData(Qt.ItemDataRole.UserRole, item.checkState().value)
         if item.column() == self._COL_EXCL:
             self._style_folder_row(item.row())
         self._autosave_settings()
@@ -7618,6 +8151,7 @@ class MainWindow(QMainWindow):
             role: str,
             callback: Any,
             title_extra: QWidget | None = None,
+            capture: dict[str, Any] | None = None,
         ) -> Card:
             card = Card(padding=14, spacing=8)
             head = QHBoxLayout()
@@ -7656,9 +8190,26 @@ class MainWindow(QMainWindow):
             button.clicked.connect(callback)
             actions.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
             card.body.addLayout(actions)
+            if capture is not None:
+                capture["description"] = description_label
+                capture["button"] = button
             return card
 
         cards: list[QWidget] = []
+        self._tools_video_capture: dict[str, Any] = {}
+        self._tools_video_badge = Badge("Checking", "neutral")
+        cards.append(
+            action_card(
+                "play",
+                "Video tools",
+                "Checking FFmpeg and FFprobe…",
+                "Manage…",
+                "secondary",
+                lambda: self._show_tool_setup_dialog(),
+                title_extra=self._tools_video_badge,
+                capture=self._tools_video_capture,
+            )
+        )
         cards.append(
             action_card(
                 "export",
@@ -7696,6 +8247,7 @@ class MainWindow(QMainWindow):
             )
         )
         self._removed_count_chip = CountChip(self.repository.get_deleted_content_count())
+        self._tools_removed_capture: dict[str, Any] = {}
         cards.append(
             action_card(
                 "trash",
@@ -7707,15 +8259,15 @@ class MainWindow(QMainWindow):
                 "secondary",
                 self._clear_deleted_content,
                 title_extra=self._removed_count_chip,
+                capture=self._tools_removed_capture,
             )
         )
         cards.append(
             action_card(
                 "eye",
                 "Appearance",
-                "Theme, interface scale, reduced motion, and high contrast. "
-                "Theme, contrast, and reduced motion apply immediately; scale "
-                "applies on the next start.",
+                "Theme, contrast, and reduced motion apply immediately. "
+                "Interface scale applies on the next start.",
                 "Edit…",
                 "secondary",
                 self._edit_appearance,
@@ -7755,9 +8307,13 @@ class MainWindow(QMainWindow):
         protected_chip = getattr(self, "_protected_count_chip", None)
         if protected_chip is not None:
             protected_chip.set_count(len(self.config.actions.protected_paths))
+        removed_count = self.repository.get_deleted_content_count()
         removed_chip = getattr(self, "_removed_count_chip", None)
         if removed_chip is not None:
-            removed_chip.set_count(self.repository.get_deleted_content_count())
+            removed_chip.set_count(removed_count)
+        clear_button = getattr(self, "_tools_removed_capture", {}).get("button")
+        if clear_button is not None:
+            clear_button.setEnabled(removed_count > 0)
 
     def _clear_deleted_content(self) -> None:
         """Forget which contents were removed; no file action is involved."""
@@ -7783,9 +8339,11 @@ class MainWindow(QMainWindow):
 
         dialog = AppearanceDialog(self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            _release_dialog(dialog)
             return
         old = self.config.appearance
         new_appearance = AppearanceConfig(**dialog.values)
+        _release_dialog(dialog)
         theme_changed = new_appearance.theme != old.theme
         contrast_changed = new_appearance.high_contrast != old.high_contrast
         scale_changed = new_appearance.scale != old.scale
@@ -7808,7 +8366,9 @@ class MainWindow(QMainWindow):
         # Only motion and/or scale changed. Motion is a QApplication
         # attribute, so it can follow the same path; scale cannot, because
         # QT_SCALE_FACTOR is read before QApplication exists.
-        _apply_appearance(QApplication.instance(), new_config)
+        app_instance = QApplication.instance()
+        if isinstance(app_instance, QApplication):
+            _apply_appearance(app_instance, new_config)
         if scale_changed:
             self._show_status_message(
                 "Appearance saved. Interface scale applies on the next start.", 5000
@@ -7828,7 +8388,9 @@ class MainWindow(QMainWindow):
     def _apply_new_appearance(self, new_config: Config, scale_changed: bool) -> None:
         """Switch theme and contrast in place, keeping the window state."""
         try:
-            _apply_appearance(QApplication.instance(), new_config)
+            app_instance = QApplication.instance()
+            if isinstance(app_instance, QApplication):
+                _apply_appearance(app_instance, new_config)
             self._rebuild_for_appearance(new_config, scale_changed)
         except Exception as e:
             logger.exception("Live appearance change failed")
@@ -7845,9 +8407,7 @@ class MainWindow(QMainWindow):
         message = "Appearance updated."
         if scale_changed:
             message += " Interface scale applies on the next start."
-        replacement = MainWindow(
-            new_config, self.repository, self.config_path, defer_review=True
-        )
+        replacement = MainWindow(new_config, self.repository, self.config_path, defer_review=True)
         replacement._restore_appearance_attributes(state)
         # Switch before showing so the first painted frame is already the tab
         # the user left, not a flash of the Scan page.
@@ -7864,9 +8424,7 @@ class MainWindow(QMainWindow):
         replacement.activateWindow()
         global _ACTIVE_WINDOW
         _ACTIVE_WINDOW = replacement
-        QTimer.singleShot(
-            0, lambda: replacement._finish_appearance_restore(state, message)
-        )
+        QTimer.singleShot(0, lambda: replacement._finish_appearance_restore(state, message))
         self.close()
         self.deleteLater()
 
@@ -7951,12 +8509,11 @@ class MainWindow(QMainWindow):
         self._log_filter.setText(state["log_filter"])
         self._render_log()
 
-    def _finish_appearance_restore(
-        self, state: dict[str, Any], message: str
-    ) -> None:
+    def _finish_appearance_restore(self, state: dict[str, Any], message: str) -> None:
         """Restore scroll positions after the new window is shown."""
         scroll = getattr(self, "_result_scroll", None)
         if scroll is not None and state["scroll"]:
+
             def restore_result_scroll() -> None:
                 with contextlib.suppress(RuntimeError):
                     scroll.verticalScrollBar().setValue(int(state["scroll"]))
@@ -7964,6 +8521,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, restore_result_scroll)
         log = getattr(self, "scan_log", None)
         if log is not None and state["log_scroll"]:
+
             def restore_log_scroll() -> None:
                 with contextlib.suppress(RuntimeError):
                     log.verticalScrollBar().setValue(int(state["log_scroll"]))
@@ -7986,12 +8544,14 @@ class MainWindow(QMainWindow):
 
         dialog = ProtectedFoldersDialog(self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            _release_dialog(dialog)
             return
+        new_config = replace(
+            self.config,
+            actions=ActionsConfig(protected_paths=dialog.paths),
+        )
+        _release_dialog(dialog)
         try:
-            new_config = replace(
-                self.config,
-                actions=ActionsConfig(protected_paths=dialog.paths),
-            )
             save_config(new_config, self.config_path)
         except (OSError, ValueError) as e:
             QMessageBox.warning(self, "Save failed", str(e))
@@ -8054,9 +8614,12 @@ class MainWindow(QMainWindow):
         self.reload_data()
 
     def _add_root_row(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "Choose scan root")
+        path = QFileDialog.getExistingDirectory(
+            self, "Choose folder to scan", _picker_start_directory(self._last_picker_dir)
+        )
         if not path:
             return
+        self._last_picker_dir = path
         self._loading_settings = True
         added = self._append_folder_row(path, excluded=False)
         self._loading_settings = False
@@ -8097,8 +8660,11 @@ class MainWindow(QMainWindow):
         self._save_settings(quiet=True)
 
     def _add_exclude_row(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "Choose folder to exclude")
+        path = QFileDialog.getExistingDirectory(
+            self, "Choose folder to exclude", _picker_start_directory(self._last_picker_dir)
+        )
         if path:
+            self._last_picker_dir = path
             self._add_exclude_paths([path])
 
     def _add_exclude_paths(self, paths: list[str]) -> None:
@@ -8120,7 +8686,7 @@ class MainWindow(QMainWindow):
     def _add_pattern_row(self) -> None:
         pattern, ok = QInputDialog.getText(
             self,
-            "Add name pattern",
+            "Exclude pattern",
             "Pattern matching file or folder names to skip\n(e.g. *.tmp, *_sample.*):",
         )
         pattern = pattern.strip()
@@ -8198,19 +8764,18 @@ class MainWindow(QMainWindow):
         # a mirror because the loader mirrors them on read (see loader.py).
         min_duration_ratio = self.duration_slider.value() / 100.0
         matching = replace(matching, min_duration_ratio=min_duration_ratio)
+        min_spin = getattr(self, "_min_size_spin", None)
+        max_spin = getattr(self, "_max_size_spin", None)
+        include_edit = getattr(self, "_include_path_edit", None)
         min_size_bytes = (
-            self._min_size_spin.value() * 1024 * 1024
-            if getattr(self, "_min_size_spin", None) is not None
-            else self.config.min_size_bytes
+            min_spin.value() * 1024 * 1024 if min_spin is not None else self.config.min_size_bytes
         )
         max_size_bytes = (
-            self._max_size_spin.value() * 1024 * 1024
-            if getattr(self, "_max_size_spin", None) is not None
-            else self.config.max_size_bytes
+            max_spin.value() * 1024 * 1024 if max_spin is not None else self.config.max_size_bytes
         )
         include_path_contains = (
-            self._include_path_edit.text().strip()
-            if getattr(self, "_include_path_edit", None) is not None
+            include_edit.text().strip()
+            if include_edit is not None
             else self.config.include_path_contains
         )
         try:
@@ -8252,17 +8817,191 @@ class MainWindow(QMainWindow):
             )
 
     def _on_scan_toggle(self) -> None:
-        if self.scan_worker and self.scan_worker.isRunning():
-            self._cancel_scan()
-        elif getattr(self, "_rendering_previews", False):
+        # Previews belong to the finished scan. Check them first: the QThread
+        # can still report running for a moment after finished_scan, and
+        # cancelling it would leave the preview phase without its Stop route.
+        if getattr(self, "_rendering_previews", False):
             # "Stop" during the preview phase = skip the remaining
             # renders: clearing pending stales every queued job (worker
             # pull → entry gone → skip); in-flight jobs still finish
             self._preview_paths = set()
-            self.sheet_loader.pending.clear()
+            self.sheet_loader.cancel_pending()
             self._on_pending_changed(0)
+        elif self.scan_worker and self.scan_worker.isRunning():
+            self._cancel_scan()
         else:
             self._start_scan()
+
+    def _initial_video_tool_check(self) -> None:
+        if self._closing:
+            return
+        self._refresh_video_tools(adopt=True)
+
+    def _missing_tool_sentence(self, health: VideoToolHealth) -> str:
+        missing = health.missing_kinds
+        if "ffprobe" in missing and "ffmpeg" in missing:
+            return (
+                "FFmpeg and FFprobe are missing. Previews, video details, and scans "
+                "need both tools."
+            )
+        if "ffprobe" in missing:
+            return "FFprobe is missing. Video details and scans need FFprobe."
+        if self.config.matching.enabled:
+            return "FFmpeg is missing. Previews and perceptual matching need FFmpeg."
+        return "FFmpeg is missing. Previews need FFmpeg."
+
+    def _update_video_tool_ui(self, health: VideoToolHealth) -> None:
+        banner = getattr(self, "tool_banner", None)
+        if banner is not None:
+            if health.any_missing:
+                text = self._missing_tool_sentence(health)
+                if health.blocks_scan(self.config.matching.enabled):
+                    text += " Scanning is paused until it is available."
+                self._tool_banner_text.setText(text)
+                badge = getattr(self, "_tool_banner_badge", None)
+                if badge is not None:
+                    badge.setText("Setup needed")
+                    badge.set_kind("warning")
+                winget_ok = winget_executable() is not None
+                install = getattr(self, "_tool_banner_install", None)
+                if install is not None:
+                    install.setEnabled(winget_ok)
+                    install.setToolTip(
+                        ""
+                        if winget_ok
+                        else "winget is not available. Use Locate FFmpeg… or the download page."
+                    )
+                banner.show()
+            else:
+                banner.hide()
+        refs = getattr(self, "_tools_video_capture", {})
+        description = refs.get("description")
+        if description is not None:
+            description.setText(
+                "FFmpeg and FFprobe are ready."
+                if health.all_found
+                else self._missing_tool_sentence(health)
+            )
+        badge = getattr(self, "_tools_video_badge", None)
+        if badge is not None:
+            badge.setText("Ready" if health.all_found else "Missing")
+            badge.set_kind("neutral" if health.all_found else "warning")
+
+    def _refresh_video_tools(self, *, adopt: bool = False) -> VideoToolHealth:
+        health = check_video_tools(self.config)
+        if adopt and health.any_missing:
+            discovered = discover_video_tools()
+            ffmpeg_path = self.config.matching.ffmpeg_path
+            ffprobe_path = self.config.ffprobe.executable_path
+            changed = False
+            for kind in health.missing_kinds:
+                found = discovered.status_for(kind)
+                if found.found and found.resolved and validate_tool(found.resolved, kind):
+                    if kind == "ffmpeg":
+                        ffmpeg_path = found.resolved
+                    else:
+                        ffprobe_path = found.resolved
+                    changed = True
+            if changed:
+                save_error = self._set_tool_paths(ffmpeg_path, ffprobe_path)
+                if save_error:
+                    logger.warning("Could not save discovered tool paths: %s", save_error)
+                health = check_video_tools(self.config)
+        self._video_tool_health = health
+        self._update_video_tool_ui(health)
+        self._sync_scan_controls()
+        return health
+
+    def _set_tool_paths(self, ffmpeg_path: str, ffprobe_path: str) -> str | None:
+        old_ffmpeg = self.sheet_loader.ffmpeg_path
+        old_ffmpeg_config = self.config.matching.ffmpeg_path
+        old_ffprobe_config = self.config.ffprobe.executable_path
+        self.config = replace(
+            self.config,
+            matching=replace(self.config.matching, ffmpeg_path=ffmpeg_path),
+            ffprobe=replace(self.config.ffprobe, executable_path=ffprobe_path),
+        )
+        save_ffmpeg = ffmpeg_path if ffmpeg_path != old_ffmpeg_config else None
+        save_ffprobe = ffprobe_path if ffprobe_path != old_ffprobe_config else None
+        save_error: str | None = None
+        if save_ffmpeg is not None or save_ffprobe is not None:
+            try:
+                save_tool_paths(
+                    self.config_path,
+                    ffmpeg_path=save_ffmpeg,
+                    ffprobe_path=save_ffprobe,
+                )
+            except OSError as exc:
+                save_error = str(exc)
+        if ffmpeg_path != old_ffmpeg:
+            self.sheet_loader.set_ffmpeg_path(ffmpeg_path)
+            self._retry_previews_after_tool_fix()
+        return save_error
+
+    def _retry_previews_after_tool_fix(self) -> None:
+        self.sheet_loader.failed.clear()
+        for cards in self.cards.values():
+            for card in cards:
+                with contextlib.suppress(RuntimeError):
+                    card.retry_sheet()
+
+    def _on_tool_paths_applied(self, ffmpeg_path: str, ffprobe_path: str) -> None:
+        save_error = self._set_tool_paths(ffmpeg_path, ffprobe_path)
+        health = self._refresh_video_tools(adopt=False)
+        dialog = self._tool_dialog
+        if dialog is not None:
+            dialog.set_health(health)
+        if save_error:
+            message = f"FFmpeg is ready, but the configuration could not be saved: {save_error}"
+            if dialog is not None:
+                dialog.set_message(message, error=True)
+            self._show_status_message(message, 8000)
+        elif health.all_found:
+            if dialog is not None:
+                dialog.set_message("FFmpeg is ready.")
+            self._show_status_message("FFmpeg is ready.", 4000)
+
+    def _show_tool_setup_dialog(self, *, auto_install: bool = False) -> None:
+        if self._closing:
+            return
+        health = self._refresh_video_tools(adopt=True)
+        dialog = VideoToolSetupDialog(self, health)
+        dialog.paths_applied.connect(self._on_tool_paths_applied)
+        dialog.recheck_requested.connect(lambda: self._recheck_tools_from_dialog(dialog))
+        self._tool_dialog = dialog
+        if auto_install and health.any_missing and winget_executable() is not None:
+            dialog.start_install()
+        try:
+            dialog.exec()
+        finally:
+            self._tool_dialog = None
+            _release_dialog(dialog)
+
+    def _recheck_tools_from_dialog(self, dialog: VideoToolSetupDialog) -> None:
+        if self._closing:
+            return
+        health = self._refresh_video_tools(adopt=True)
+        dialog.set_health(health)
+        if health.all_found:
+            self._show_status_message("FFmpeg is ready.", 4000)
+
+    def _locate_tools_from_notice(self) -> None:
+        if self._closing:
+            return
+        pair, error = locate_tool_pair(self)
+        if error:
+            QMessageBox.warning(self, "FFmpeg folder", error)
+            return
+        if pair is None:
+            return
+        self._on_tool_paths_applied(*pair)
+
+    def _open_ffmpeg_download_page(self) -> None:
+        QDesktopServices.openUrl(QUrl(DOWNLOAD_URL))
+        self._show_status_message(
+            "Opened the FFmpeg download page in your browser. Unzip it, then click Locate FFmpeg….",
+            10000,
+        )
 
     def _sync_scan_controls(self) -> None:
         """Gate both Scan buttons on whether a folder is selected.
@@ -8276,9 +9015,20 @@ class MainWindow(QMainWindow):
         running = bool(self.scan_worker and self.scan_worker.isRunning())
         previewing = bool(getattr(self, "_rendering_previews", False))
         now = getattr(self, "scan_now_button", None)
+        health = getattr(self, "_video_tool_health", None)
+        tools_blocked = health is not None and health.blocks_scan(self.config.matching.enabled)
+        tool_tip = ""
+        if tools_blocked and health is not None:
+            kinds = health.missing_for_scan(self.config.matching.enabled)
+            names = " and ".join(health.status_for(kind).display_name for kind in kinds)
+            verb = "is" if len(kinds) == 1 else "are"
+            tool_tip = f"{names} {verb} missing. Click to install or locate FFmpeg."
         if now is not None:
             now.setEnabled(self._has_roots and not running and not previewing)
-            now.setToolTip("Add a folder to scan first." if not self._has_roots else "")
+            if not self._has_roots:
+                now.setToolTip("Add a folder to scan first.")
+            else:
+                now.setToolTip(tool_tip)
         stop = getattr(self, "scan_button", None)
         if stop is not None:
             # While a scan or its preview phase runs this button is the Stop
@@ -8286,6 +9036,8 @@ class MainWindow(QMainWindow):
             stop.setEnabled(self._has_roots and not self._stopping)
             if not self._has_roots:
                 stop.setToolTip("Add a folder to scan first.")
+            elif tool_tip:
+                stop.setToolTip(tool_tip)
 
     def _set_progress_idle(self) -> None:
         """Return the bottom bar to the last-scan summary and hide the panel."""
@@ -8330,6 +9082,11 @@ class MainWindow(QMainWindow):
             # Nothing to walk: the status strip says what to do instead of
             # letting the scan create a row that reports zero files
             self._show_status_message("Add a folder to scan first.", 5000)
+            self._sync_scan_controls()
+            return
+        health = self._refresh_video_tools(adopt=True)
+        if health.blocks_scan(self.config.matching.enabled):
+            self._show_tool_setup_dialog()
             self._sync_scan_controls()
             return
         self._stopping = False
@@ -8382,11 +9139,23 @@ class MainWindow(QMainWindow):
         # QThread's finished signal.
         finished = getattr(self.scan_worker, "finished", None)
         if finished is not None:
-            finished.connect(self._apply_pending_appearance)
+            finished.connect(self._on_scan_worker_finished)
         self.scan_worker.start()
+
+    def _on_scan_worker_finished(self) -> None:
+        """Release the worker reference once the thread has really stopped."""
+        self._apply_pending_appearance()
+        worker = self.scan_worker
+        if worker is not None:
+            is_running = getattr(worker, "isRunning", lambda: False)()
+            if not is_running:
+                self.scan_worker = None
+        self._sync_scan_controls()
 
     def _toggle_pause(self) -> None:
         """Pause or resume the current scan without discarding work."""
+        if getattr(self, "_rendering_previews", False):
+            return
         if self.scan_worker is None or not self.scan_worker.isRunning() or self._stopping:
             return
         if getattr(self, "_scan_paused", False):
@@ -8596,6 +9365,11 @@ class MainWindow(QMainWindow):
         visible = [e for e in self._scan_log_records if self._log_matches(e)]
         self._log_matching = len(visible)
         self._log_rendered = visible[-_SCAN_LOG_MAX_ROWS:]
+        self.scan_log.setPlaceholderText(
+            _LOG_FILTER_EMPTY_TEXT
+            if self._scan_log_records and not visible
+            else _LOG_EMPTY_TEXT
+        )
         self.scan_log.clear()
         if self._log_rendered:
             # One append for the batch, not one per row: appendHtml parses
@@ -8616,6 +9390,12 @@ class MainWindow(QMainWindow):
         total = len(self._scan_log_records)
         matching = self._log_matching
         shown = len(self._log_rendered)
+        copy_button = getattr(self, "_copy_log_button", None)
+        if copy_button is not None:
+            copy_button.setEnabled(bool(shown))
+        save_button = getattr(self, "_save_log_button", None)
+        if save_button is not None:
+            save_button.setEnabled(bool(total))
         if not total:
             self._log_footer.setText("")
             return
@@ -8984,7 +9764,7 @@ class MainWindow(QMainWindow):
         span = state["last_progress_at"] - state["started"]
         if done <= 0 or span <= 0:
             return 0.0
-        return done / max(0.001, span)
+        return float(done / max(0.001, span))
 
     def _phase_eta(self, completed: int, total: int, rate: float) -> str:
         """Roughly how long the rest of this phase needs, or "" when the number
@@ -9056,6 +9836,7 @@ class MainWindow(QMainWindow):
         self._stopping = False
         self.scan_button.setText("▶  Scan")
         self.scan_button.setToolTip("")
+        self._refresh_video_tools(adopt=False)
         self._sync_scan_controls()
         self._close_phase_log()
         # Reload before summarising: the summary counts the pairs the review
@@ -9073,7 +9854,7 @@ class MainWindow(QMainWindow):
             self._cancel_page_gate()
             # Older warm-ups and paging prefetches belong to the review that
             # is being replaced; the preview gate measures only this page.
-            self.sheet_loader.pending.clear()
+            self.sheet_loader.cancel_pending()
             self._preview_paths = self._prefetch_result_sheets()
         self._preview_total = len(self._preview_paths)
         self._rendering_previews = self._preview_total > 0
@@ -9085,6 +9866,8 @@ class MainWindow(QMainWindow):
             self._progress_panel.show()
             self._status_strip.hide()
             self.scan_now_button.setEnabled(False)
+            if getattr(self, "pause_button", None) is not None:
+                self.pause_button.setEnabled(False)
             self.progress_phase_label.setText("Rendering previews")
             self.progress_meta_label.setText(f"{self._preview_total:,} contact sheets")
             self.progress_percent_label.setText("0%")
@@ -9199,7 +9982,7 @@ class MainWindow(QMainWindow):
         self._log(
             f"  computed: {num('files_hashed'):,} hashed, {num('files_signed'):,} signed, "
             f"{num('files_fingerprinted'):,} fingerprinted, "
-            f"{num('files_head_bagged'):,} head-scanned",
+            f"{num('files_head_bagged'):,} video starts matched",
             level="detail",
             stage="scan",
         )
@@ -9271,7 +10054,7 @@ class MainWindow(QMainWindow):
         total = getattr(self, "_preview_total", 0)
         if not total:
             return
-        tracked = getattr(self, "_preview_paths", set())
+        tracked: set[str] = getattr(self, "_preview_paths", set())
         if tracked:
             # Count only the sheets this preview phase queued; a stale
             # completion from an earlier warm-up must not move this bar.
@@ -9415,20 +10198,22 @@ class MainWindow(QMainWindow):
             home.addWidget(right, 1, 0, 1, 2)
             home.setColumnStretch(0, 1)
             home.setColumnStretch(1, 0)
+            home.setRowStretch(0, 1)
+            home.setRowStretch(1, 1)
         else:
             home.addWidget(left, 0, 0)
             home.addWidget(right, 0, 1)
             home.setColumnStretch(0, 3)
             home.setColumnStretch(1, 2)
+            home.setRowStretch(0, 1)
+            home.setRowStretch(1, 0)
 
     def _update_review_layout(self) -> None:
         """Stack the Results toolbar and pair headers on narrow windows."""
         bar = getattr(self, "_review_toolbar_bar", None)
         if bar is not None:
             margins = getattr(self, "_review_toolbar_margins", None)
-            horizontal = (
-                margins.left() + margins.right() if margins is not None else 0
-            )
+            horizontal = margins.left() + margins.right() if margins is not None else 0
             needed = (
                 bar._leading.sizeHint().width()
                 + bar._trailing.sizeHint().width()
@@ -9470,9 +10255,7 @@ class MainWindow(QMainWindow):
         if margins.bottom() != bottom:
             # Only the bottom moves: the top margin is the gap between the
             # title bar and the tab strip and must survive the update.
-            layout.setContentsMargins(
-                margins.left(), margins.top(), margins.right(), bottom
-            )
+            layout.setContentsMargins(margins.left(), margins.top(), margins.right(), bottom)
 
     def _bottom_taskbar_overlap(self) -> int:
         """How much of this window's client area sits under the taskbar."""
@@ -9487,10 +10270,7 @@ class MainWindow(QMainWindow):
         # it belongs, and only when the work area did not already reserve it.
         # Other monitors still get the reserved-work-area case.
         taskbar = None
-        if (
-            screen is QApplication.primaryScreen()
-            and available.bottom() == full.bottom()
-        ):
+        if screen is QApplication.primaryScreen() and available.bottom() == full.bottom():
             taskbar = taskbar_edge_and_thickness()
         return _bottom_taskbar_inset(
             QRect(self.mapToGlobal(QPoint(0, 0)), self.size()),
@@ -9562,7 +10342,10 @@ def _crash_log_path(config: Config) -> Path:
     configured = getattr(config.logging, "file_path", None)
     if configured:
         return Path(configured).with_name("video-dupes-crash.log")
-    return Path.cwd() / "akin-video-finder-crash.log"
+    app_data = os.environ.get("APPDATA")
+    if app_data:
+        return Path(app_data) / "akin-video-finder" / "akin-video-finder-crash.log"
+    return Path.home() / "akin-video-finder-crash.log"
 
 
 def _install_crash_logging(config: Config) -> Path:
@@ -9575,6 +10358,10 @@ def _install_crash_logging(config: Config) -> Path:
     """
     global _crash_handle
     path = _crash_log_path(config)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        path = Path.home() / "akin-video-finder-crash.log"
     _crash_handle = open(  # noqa: SIM115 - kept open for faulthandler
         path, "a", encoding="utf-8", buffering=1
     )
@@ -9586,9 +10373,7 @@ def _install_crash_logging(config: Config) -> Path:
 
     def exception_hook(exc_type: type[BaseException], exc: BaseException, tb: Any) -> None:
         text = "".join(traceback.format_exception(exc_type, exc, tb))
-        write(
-            f"\n[{datetime.now(UTC).isoformat()}] UNHANDLED PYTHON EXCEPTION\n{text}\n"
-        )
+        write(f"\n[{datetime.now(UTC).isoformat()}] UNHANDLED PYTHON EXCEPTION\n{text}\n")
         if sys.stderr is not None:
             sys.stderr.write(text)
 
@@ -9626,9 +10411,7 @@ def _install_crash_logging(config: Config) -> Path:
         f"\n[{datetime.now(UTC).isoformat()}] GUI START "
         f"version={__version__} cwd={Path.cwd()} argv={sys.argv}\n"
     )
-    atexit.register(
-        lambda: write(f"[{datetime.now(UTC).isoformat()}] GUI CLEAN EXIT\n")
-    )
+    atexit.register(lambda: write(f"[{datetime.now(UTC).isoformat()}] GUI CLEAN EXIT\n"))
     return path
 
 
@@ -9657,6 +10440,59 @@ def _set_native_color_scheme(theme: str | None) -> None:
         scheme = Qt.ColorScheme.Dark if theme == "dark" else Qt.ColorScheme.Light
     with contextlib.suppress(Exception):
         setter(scheme)
+
+
+def _apply_native_title_bar(window: QWidget, dark: bool | None) -> None:
+    """Match the Windows native caption bar to the app theme."""
+    if dark is None or sys.platform != "win32":
+        return
+    app = QApplication.instance()
+    if app is not None and app.platformName() in {"offscreen", "minimal"}:
+        return
+    if not isinstance(window, QWidget) or not window.isWindow():
+        return
+    try:
+        hwnd = ctypes.c_void_p(int(window.winId()))
+    except (RuntimeError, ValueError):
+        return
+    value = ctypes.c_int(1 if dark else 0)
+    with contextlib.suppress(AttributeError, OSError):
+        dwmapi = ctypes.windll.dwmapi
+        for attribute in (20, 19):
+            result = dwmapi.DwmSetWindowAttribute(
+                hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value)
+            )
+            if result == 0:
+                break
+
+
+class _TitleBarThemeFilter(QObject):
+    """Apply the current title-bar theme to every new top-level window."""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Show and isinstance(watched, QWidget):
+            _apply_native_title_bar(watched, _TITLE_BAR_DARK)
+        return False
+
+
+def _install_title_bar_filter(app: QApplication) -> None:
+    global _TITLE_BAR_FILTER, _TITLE_BAR_FILTER_APP
+    if _TITLE_BAR_FILTER is not None and _TITLE_BAR_FILTER_APP is app:
+        return
+    _TITLE_BAR_FILTER = _TitleBarThemeFilter()
+    _TITLE_BAR_FILTER_APP = app
+    app.installEventFilter(_TITLE_BAR_FILTER)
+
+
+def _apply_title_bar_theme(app: QApplication) -> None:
+    global _TITLE_BAR_DARK
+    if not isinstance(app, QGuiApplication):
+        return
+    window_color = app.palette().color(QPalette.ColorRole.Window)
+    _TITLE_BAR_DARK = window_color.lightness() < 128
+    _install_title_bar_filter(app)
+    for window in app.topLevelWidgets():
+        _apply_native_title_bar(window, _TITLE_BAR_DARK)
 
 
 def _apply_appearance(app: QApplication, config: Config) -> None:
@@ -9731,6 +10567,7 @@ def _apply_appearance(app: QApplication, config: Config) -> None:
         if effect is not None:
             with contextlib.suppress(Exception):
                 app.setEffectEnabled(effect, effects_enabled)
+    _apply_title_bar_theme(app)
 
 
 def run_gui(config: Config, config_path: Path) -> int:

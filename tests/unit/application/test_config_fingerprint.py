@@ -24,7 +24,7 @@ def _config(**matching):
 
 class TestConfigFingerprint:
     def test_is_versioned(self):
-        assert config_fingerprint(_config()).startswith("v3:")
+        assert config_fingerprint(_config()).startswith("v4:")
 
     def test_changes_with_a_matching_threshold(self):
         assert config_fingerprint(_config()) != config_fingerprint(_config(possible_threshold=0.6))
@@ -38,6 +38,12 @@ class TestConfigFingerprint:
         a = Config(roots=[RootConfig(path="/a")])
         b = Config(roots=[RootConfig(path="/b")])
         assert config_fingerprint(a) != config_fingerprint(b)
+
+    def test_changes_with_include_hidden(self):
+        cfg = _config()
+        assert config_fingerprint(cfg) != config_fingerprint(
+            replace(cfg, include_hidden=not cfg.include_hidden)
+        )
 
     def test_changes_with_scan_patterns(self):
         a = Config(roots=[RootConfig(path="/library")])

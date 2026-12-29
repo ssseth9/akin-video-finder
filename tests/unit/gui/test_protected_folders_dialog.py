@@ -46,17 +46,44 @@ def test_dialog_adds_and_removes_folders(window, tmp_path, monkeypatch) -> None:
     )
 
     dialog = gui_app.ProtectedFoldersDialog(window)
+    assert dialog._remove_button.isEnabled() is False
+    assert dialog._empty_state.isHidden() is False
+    assert dialog.list_widget.isHidden() is True
     dialog._add_folder()
     dialog._add_folder()
 
     assert dialog.paths == [str(folder)]
     assert dialog.list_widget.count() == 1
+    assert dialog._empty_state.isHidden() is True
+    assert dialog.list_widget.isHidden() is False
+    assert dialog._remove_button.isEnabled() is False
 
     dialog.list_widget.setCurrentRow(0)
+    assert dialog._remove_button.isEnabled() is True
     dialog._remove_selected()
 
     assert dialog.paths == []
     assert dialog.list_widget.count() == 0
+    assert dialog._remove_button.isEnabled() is False
+    assert dialog._empty_state.isHidden() is False
+
+
+def test_folder_picker_title_and_start_directory(window, tmp_path, monkeypatch) -> None:
+    folder = tmp_path / "Masters"
+    folder.mkdir()
+    calls = []
+
+    def fake_picker(*args, **kwargs):
+        calls.append(args)
+        return str(folder)
+
+    monkeypatch.setattr(gui_app.QFileDialog, "getExistingDirectory", staticmethod(fake_picker))
+    dialog = gui_app.ProtectedFoldersDialog(window)
+    dialog._add_folder()
+
+    assert calls[0][1] == "Choose folder to protect"
+    assert calls[0][2]
+    assert window._last_picker_dir == str(folder)
 
 
 def test_save_writes_protected_paths(window, tmp_path, monkeypatch) -> None:

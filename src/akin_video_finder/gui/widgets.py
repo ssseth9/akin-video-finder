@@ -315,10 +315,10 @@ class BackdropBlur(QWidget):
     def refresh(self) -> None:
         """Grab the window without the overlay, blur it, and cover the window."""
         self.hide()
-        pixmap = self._window.grab()
-        if pixmap.isNull():
+        snapshot = blurred_snapshot(self._window, self._radius)
+        if snapshot is None:
             return
-        self._pixmap = _blurred(pixmap, self._radius)
+        self._pixmap = snapshot
         self.setGeometry(self._window.rect())
         self.show()
         self.raise_()
@@ -338,11 +338,53 @@ class BackdropBlur(QWidget):
         pixmap = self._pixmap
         if pixmap is None:
             return
+        _paint_snapshot(painter, pixmap, QSizeF(device), self._dim)
+
+
+def blurred_snapshot(window: QWidget, radius: int = 24) -> QPixmap | None:
+    """Grab ``window`` and return a blurred copy, or None when the grab failed."""
+    pixmap = window.grab()
+    if pixmap.isNull():
+        return None
+    return _blurred(pixmap, radius)
+
+
+def paint_blurred_snapshot(
+    painter: QPainter,
+    widget: QWidget,
+    pixmap: QPixmap | None,
+    dim: int = 25,
+) -> None:
+    """Paint a blurred snapshot across the whole device area of ``widget``.
+
+    A scaled display paints into a device-sized store; a logical target would
+    cover only a corner of the widget. A missing snapshot paints black so an
+    opaque host never shows through.
+    """
+    dpr = widget.devicePixelRatioF()
+    target = QSizeF(widget.width() * dpr, widget.height() * dpr)
+    if pixmap is None:
+        painter.save()
         painter.setWorldTransform(QTransform())
-        target = QRectF(0, 0, device.width(), device.height())
-        painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
-        if self._dim:
-            painter.fillRect(target, QColor(0, 0, 0, self._dim))
+        painter.fillRect(QRectF(0, 0, target.width(), target.height()), QColor(0, 0, 0))
+        painter.restore()
+        return
+    _paint_snapshot(painter, pixmap, target, dim)
+
+
+def _paint_snapshot(
+    painter: QPainter,
+    pixmap: QPixmap,
+    device: QSizeF,
+    dim: int,
+) -> None:
+    painter.save()
+    painter.setWorldTransform(QTransform())
+    target = QRectF(0, 0, device.width(), device.height())
+    painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
+    if dim:
+        painter.fillRect(target, QColor(0, 0, 0, dim))
+    painter.restore()
 
 
 def _blurred(pixmap: QPixmap, radius: int) -> QPixmap:

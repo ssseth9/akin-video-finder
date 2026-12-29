@@ -987,7 +987,7 @@ class TestProbeHitsReachTheDatabase:
         assert len(repo.rows) == 1
         assert repo.rows[0]["classification"] == CLASS_VERY_LIKELY
         assert result.very_likely == 1
-        assert repo.commits == 1
+        assert repo.commits == 2  # delete of old pairs, then the recorded shift
 
 
 class TestCheckpointBars:

@@ -86,9 +86,7 @@ class TestDismissedPairs:
         with pytest.raises(ValueError):
             repo.dismiss_pair("e:\\vids\\a.mp4", "e:\\vids\\b.mp4", reason="not-a-reason")
         with pytest.raises(ValueError):
-            repo.dismiss_pairs(
-                [("e:\\vids\\a.mp4", "e:\\vids\\b.mp4")], reason="not-a-reason"
-            )
+            repo.dismiss_pairs([("e:\\vids\\a.mp4", "e:\\vids\\b.mp4")], reason="not-a-reason")
 
     def test_schema_version_includes_dismissed_table(self, repo: DatabaseRepository) -> None:
         version = repo.conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
@@ -232,9 +230,7 @@ class TestBulkDismissPairs:
 
         assert repo.get_dismissed_pairs() == set()
 
-    def test_bulk_dismiss_applies_one_reason_to_every_row(
-        self, repo: DatabaseRepository
-    ) -> None:
+    def test_bulk_dismiss_applies_one_reason_to_every_row(self, repo: DatabaseRepository) -> None:
         repo.dismiss_pairs(
             [
                 ("e:\\vids\\a.mp4", "e:\\vids\\b.mp4"),
@@ -447,9 +443,7 @@ def test_migration_18_keeps_legacy_rows_without_a_reason(tmp_path: Path) -> None
 
     _apply_migration(db, 18, Migration18())
 
-    row = db.execute(
-        "SELECT key_a, key_b, reason FROM dismissed_pairs"
-    ).fetchone()
+    row = db.execute("SELECT key_a, key_b, reason FROM dismissed_pairs").fetchone()
     assert row == ("e:\\vids\\a.mp4", "e:\\vids\\b.mp4", None)
     db.close()
 

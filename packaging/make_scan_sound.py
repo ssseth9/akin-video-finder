@@ -40,9 +40,7 @@ PARTIALS = ((1.0, 1.0), (2.0, 0.24), (3.0, 0.08))
 
 def _decaying_note(t: float, frequency: float, amplitude: float, decay: float) -> float:
     envelope = (1.0 - math.exp(-t / ATTACK_S)) * math.exp(-t / decay)
-    tone = sum(
-        gain * math.sin(2.0 * math.pi * frequency * ratio * t) for ratio, gain in PARTIALS
-    )
+    tone = sum(gain * math.sin(2.0 * math.pi * frequency * ratio * t) for ratio, gain in PARTIALS)
     return amplitude * envelope * tone
 
 

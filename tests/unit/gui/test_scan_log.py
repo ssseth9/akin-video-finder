@@ -129,12 +129,34 @@ class TestFilters:
     def test_filter_box_ends_after_its_placeholder(self, window):
         win = window()
         # The placeholder is the legend for what the box matches, and the
-        # box is no wider than that legend. It can shrink on a narrow window,
-        # so the minimum is below the placeholder cap.
+        # box is no wider than that legend. The minimum still fits the whole
+        # legend so it is never elided at normal window widths.
         placeholder = win._log_filter.placeholderText()
         width = win._log_filter.fontMetrics().horizontalAdvance(placeholder)
         assert width < win._log_filter.maximumWidth() <= width + 60
+        assert win._log_filter.minimumWidth() >= width
         assert win._log_filter.minimumWidth() < win._log_filter.maximumWidth()
+
+    def test_empty_log_disables_copy_and_save(self, window):
+        win = window()
+        assert win._copy_log_button.isEnabled() is False
+        assert win._save_log_button.isEnabled() is False
+
+        win._log("one line")
+
+        assert win._copy_log_button.isEnabled() is True
+        assert win._save_log_button.isEnabled() is True
+
+    def test_filter_with_no_matches_sets_a_filter_placeholder(self, window):
+        win = window()
+        win._log("Reading video frames  P:/v/a.mp4")
+        win._log_filter.setText("nothing matches this")
+
+        assert win.scan_log.placeholderText() == "No log lines match the current filter."
+
+        win._log_filter.clear()
+
+        assert win.scan_log.placeholderText() != "No log lines match the current filter."
 
     def test_the_toolbar_names_errors_and_the_copy_action(self, window):
         win = window()
@@ -159,6 +181,7 @@ class TestPhaseNames:
         "probing",
         "hashing",
         "signing",
+        "headbag",
         "blocking",
         "verifying",
         "offset",
@@ -171,7 +194,7 @@ class TestPhaseNames:
         assert set(gui_app._PHASE_LABELS) == set(self.PHASES)
 
     def test_no_pipeline_vocabulary_survives(self):
-        jargon = ("probe", "hash", "sign", "fingerprint", "block", "verif", "phase")
+        jargon = ("probe", "hash", "sign", "fingerprint", "block", "verif", "phase", "head")
         for label in gui_app._PHASE_LABELS.values():
             assert not [word for word in jargon if word in label.lower()], label
 
@@ -186,6 +209,9 @@ class TestPhaseNames:
 
     def test_unknown_phase_keeps_a_tidied_name(self):
         assert gui_app._phase_label("new_stage") == "New stage"
+
+    def test_the_start_matching_phase_uses_the_chosen_name(self):
+        assert gui_app._phase_label("headbag") == "Matching video starts"
 
 
 class TestScanShape:
@@ -401,6 +427,19 @@ class TestSummary:
         win._log_scan_summary(self._result(errors))
         assert "3 errors" in _records(win)
         assert not any("listed in red" in t for t in _records(win))
+
+    def test_probe_errors_read_as_errors_and_appear_in_errors_only(self, window):
+        win = self._window(window)
+        errors = [
+            "Could not read video details for P:/v/broken.mkv: invalid data found",
+            "Could not read video details for P:/v/zero.mkv: FFprobe returned no result",
+        ]
+        win._log_scan_summary(self._result(errors))
+        win._log_errors_box.setChecked(True)
+
+        assert "2 errors" in _records(win)
+        assert len(_shown(win)) == 2
+        assert all("Could not read video details" in t for t in _shown(win))
 
     def test_counters_live_in_a_details_block_behind_the_files_box(self, window):
         win = self._window(window, [self._pair("POSSIBLE", 1, 2)], decisions={1: "keep"})

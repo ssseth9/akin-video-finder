@@ -174,9 +174,7 @@ def generate_contact_sheet(
             # 0:V, not 0:v — "0:v" is every video stream, and a file with
             # embedded cover art has two. Mapping both asked the image
             # muxer for two outputs from one path and it wrote neither.
-            filters = ";".join(
-                f"[{i}:V:0]{scale_pad}[v{i}]" for i in range(len(indexes))
-            )
+            filters = ";".join(f"[{i}:V:0]{scale_pad}[v{i}]" for i in range(len(indexes)))
             args += ["-filter_complex", filters]
             for slot, index in enumerate(indexes):
                 args += [
@@ -187,9 +185,7 @@ def generate_contact_sheet(
                     str(tile_paths[index]),
                 ]
             try:
-                result = run_ffmpeg_bounded(
-                    args, int(max(5.0, min(remaining, batch_budget)))
-                )
+                result = run_ffmpeg_bounded(args, int(max(5.0, min(remaining, batch_budget))))
                 if result.returncode != 0 and not any(
                     tile_paths[index].exists() for index in indexes
                 ):
@@ -198,9 +194,7 @@ def generate_contact_sheet(
                         f"{result.stderr.decode(errors='replace')[:200]}"
                     )
             except (subprocess.TimeoutExpired, OSError) as e:
-                logger.warning(
-                    f"Contact sheet batch {base} failed for {file_path}: {e}"
-                )
+                logger.warning(f"Contact sheet batch {base} failed for {file_path}: {e}")
             for index in indexes:
                 if not _tile_is_complete(tile_paths[index]):
                     missing.append(index)
@@ -233,9 +227,7 @@ def generate_contact_sheet(
                 str(tile_paths[index]),
             ]
             try:
-                run_ffmpeg_bounded(
-                    args, int(max(5.0, min(remaining, tile_budget)))
-                )
+                run_ffmpeg_bounded(args, int(max(5.0, min(remaining, tile_budget))))
             except (subprocess.TimeoutExpired, OSError) as e:
                 # One lost sample is not a lost sheet: the hole fills from a
                 # sibling below, so carry on with the rest

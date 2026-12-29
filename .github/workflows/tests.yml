@@ -40,5 +40,19 @@ jobs:
       - name: Lint
         run: python -m ruff check src tests tools
 
+      - name: Format check
+        run: python -m ruff format --check .
+
+      - name: Type check
+        run: python -m mypy src
+
       - name: Test
         run: python -m pytest -q
+
+      - name: Release tool tests
+        run: python -m pytest tools/tests -q
+
+      - name: Layout check
+        env:
+          QT_QPA_PLATFORM: windows
+        run: python tools/layout_check.py

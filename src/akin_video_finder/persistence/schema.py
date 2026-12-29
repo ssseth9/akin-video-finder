@@ -1,5 +1,6 @@
 """Database schema and migrations for Akin Video Finder."""
 
+import json
 import sqlite3
 from pathlib import Path
 from typing import Final
@@ -7,7 +8,7 @@ from typing import Final
 from akin_video_finder.core.content_identity import content_key
 
 # Current schema version
-SCHEMA_VERSION: Final = 18
+SCHEMA_VERSION: Final = 20
 
 
 class Migration:
@@ -667,12 +668,10 @@ class Migration17(Migration):
             )
         """)
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_pair_verdicts_file_a"
-            " ON pair_verdicts(file_a_id)"
+            "CREATE INDEX IF NOT EXISTS idx_pair_verdicts_file_a ON pair_verdicts(file_a_id)"
         )
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_pair_verdicts_file_b"
-            " ON pair_verdicts(file_b_id)"
+            "CREATE INDEX IF NOT EXISTS idx_pair_verdicts_file_b ON pair_verdicts(file_b_id)"
         )
         conn.execute("""
             CREATE TABLE IF NOT EXISTS deleted_content (
@@ -703,6 +702,78 @@ class Migration18(Migration):
         conn.execute("ALTER TABLE dismissed_pairs ADD COLUMN reason TEXT")
 
 
+class Migration19(Migration):
+    """Normalize stored path keys after the lexical `..` fix.
+
+    Paths stored before the normalizer handled `.` and `..` keep a different
+    key for the same file. Recomputing them in place avoids creating a second
+    row on the next scan. A collision means two existing rows already describe
+    the same file; the migration stops with a clear error rather than deleting
+    history silently.
+    """
+
+    version = 19
+    description = "Normalize stored path keys"
+
+    def apply(self, conn: sqlite3.Connection) -> None:
+        """Normalize configured root and file path keys."""
+        from akin_video_finder.core.path_utils import normalize_path_key
+
+        for table in ("configured_roots", "files"):
+            rows = conn.execute(f"SELECT id, normalized_path_key FROM {table}").fetchall()
+            for row in rows:
+                old_key = row["normalized_path_key"]
+                new_key = normalize_path_key(old_key)
+                if new_key == old_key:
+                    continue
+                try:
+                    conn.execute(
+                        f"UPDATE {table} SET normalized_path_key = ? WHERE id = ?",
+                        (new_key, row["id"]),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise ValueError(
+                        f"Cannot normalize {table} path key {old_key!r}: "
+                        f"{new_key!r} collides with another row"
+                    ) from exc
+
+
+class Migration20(Migration):
+    """Index hot evidence and foreign-key lookups."""
+
+    version = 20
+    description = "Add evidence mode column and hot lookup indexes"
+
+    def apply(self, conn: sqlite3.Connection) -> None:
+        conn.execute("ALTER TABLE pair_comparisons ADD COLUMN evidence_mode TEXT")
+        rows = conn.execute(
+            "SELECT id, evidence FROM pair_comparisons WHERE evidence IS NOT NULL"
+        ).fetchall()
+        for row in rows:
+            mode: str | None = None
+            try:
+                parsed = json.loads(row["evidence"])
+                if isinstance(parsed, dict) and parsed.get("mode") is not None:
+                    mode = str(parsed["mode"])
+            except (TypeError, ValueError):
+                if '"mode": "offset-probe"' in row["evidence"]:
+                    mode = "offset-probe"
+            if mode is not None:
+                conn.execute(
+                    "UPDATE pair_comparisons SET evidence_mode = ? WHERE id = ?",
+                    (mode, row["id"]),
+                )
+        for statement in (
+            "CREATE INDEX IF NOT EXISTS idx_pair_comparisons_evidence_mode"
+            " ON pair_comparisons(evidence_mode)",
+            "CREATE INDEX IF NOT EXISTS idx_file_actions_file_id ON file_actions(file_id)",
+            "CREATE INDEX IF NOT EXISTS idx_duplicate_group_members_file_id"
+            " ON duplicate_group_members(file_id)",
+            "CREATE INDEX IF NOT EXISTS idx_review_decisions_file_id ON review_decisions(file_id)",
+        ):
+            conn.execute(statement)
+
+
 # Registry of all migrations
 MIGRATIONS: dict[int, type[Migration]] = {
     1: Migration1,
@@ -723,6 +794,8 @@ MIGRATIONS: dict[int, type[Migration]] = {
     16: Migration16,
     17: Migration17,
     18: Migration18,
+    19: Migration19,
+    20: Migration20,
 }
 
 

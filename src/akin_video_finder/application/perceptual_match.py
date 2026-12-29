@@ -20,8 +20,8 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -45,7 +45,7 @@ from akin_video_finder.metadata.frames import (
     CROP_ALGORITHM_VERSION,
     FINGERPRINT_ALGORITHM_VERSION,
     SIGNATURE_ALGORITHM_VERSION,
-    detect_crop,
+    detect_crop_with_status,
     extract_gray_frames,
     extract_gray_window,
     frame_ahash,
@@ -68,6 +68,74 @@ HEAD_BAG_ALGORITHM_VERSION = "headbag-v1"
 _PAIR_CACHE_IGNORED_SETTINGS = frozenset(
     {"ffmpeg_path", "frame_timeout_seconds", "signature_workers"}
 )
+
+
+def _bounded_completed(
+    pool: ThreadPoolExecutor,
+    items: Iterable[Any],
+    submit: Callable[[Any], Any],
+    cancellation_token: CancellationToken | None,
+    max_in_flight: int,
+) -> Iterator[tuple[Any, Future[Any]]]:
+    """Yield (item, future) pairs while keeping only a bounded window queued.
+
+    Submitting every file at once lets queued jobs hold decoded frames in
+    memory and makes cancellation wait behind them. The window keeps the
+    workers busy without retaining more than a small multiple of them.
+    """
+    iterator = iter(items)
+    pending: dict[Future[Any], Any] = {}
+    limit = max(1, max_in_flight)
+
+    def _fill() -> None:
+        while len(pending) < limit:
+            try:
+                item = next(iterator)
+            except StopIteration:
+                return
+            pending[pool.submit(submit, item)] = item
+
+    try:
+        _fill()
+        while pending:
+            if cancellation_token and cancellation_token.is_cancelled():
+                for future in pending:
+                    future.cancel()
+                break
+            done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
+            for future in done:
+                item = pending.pop(future)
+                if cancellation_token and cancellation_token.is_cancelled():
+                    future.cancel()
+                    continue
+                _fill()
+                yield item, future
+    finally:
+        for future in pending:
+            future.cancel()
+
+
+def pairs_with_min_hits(
+    index: dict[Any, set[int]],
+    cap: int,
+    min_hits: int,
+) -> dict[tuple[int, int], int]:
+    """Pairs colliding on >= min_hits distinct keys, with their hit count.
+
+    Every sighting counts, including the first: a pair that shares only one
+    band still qualifies when min_hits is 1. Buckets larger than cap are
+    uninformative slices (for example uniform dark frames) and are skipped.
+    """
+    counts: dict[tuple[int, int], int] = {}
+    for bucket in index.values():
+        if len(bucket) > cap:
+            continue
+        members = sorted(bucket)
+        for ai in range(len(members)):
+            for bi in range(ai + 1, len(members)):
+                pair = (members[ai], members[bi])
+                counts[pair] = counts.get(pair, 0) + 1
+    return {pair: hits for pair, hits in counts.items() if hits >= min_hits}
 
 
 def pair_cache_fingerprint(config: MatchingConfig) -> str:
@@ -569,7 +637,6 @@ class PerceptualMatchService:
         self.frame_size = config.frame_width * config.frame_height
         self._dismissed: set[tuple[str, str]] = set()
         self._key_by_id: dict[int, str] = {}
-        self._audio: dict[int, bytes] = {}
         self._pair_cache_fingerprint = pair_cache_fingerprint(config)
         # Crop is applied before the frame grid, so enabling it changes the
         # pixels a cached signature or fingerprint was built from.
@@ -646,7 +713,7 @@ class PerceptualMatchService:
         if file_id not in self._crop_cache:
             width = int(file_row.get("_width") or 0)
             height = int(file_row.get("_height") or 0)
-            self._crop_cache[file_id] = detect_crop(
+            crop, failed = detect_crop_with_status(
                 Path(file_row["original_path"]),
                 duration,
                 ffmpeg_path=self.config.ffmpeg_path,
@@ -657,6 +724,11 @@ class PerceptualMatchService:
                 frame_height=height or None,
                 cancellation_token=cancellation_token,
             )
+            if failed:
+                # Transient probe failure: retry on the next call instead of
+                # caching "no crop" for the rest of the scan.
+                return None
+            self._crop_cache[file_id] = crop
         return self._crop_cache[file_id]
 
     def find_perceptual_duplicates(
@@ -678,6 +750,10 @@ class PerceptualMatchService:
         # classes this pass produces are recomputed.
         for classification in (CLASS_VERY_LIKELY, CLASS_POSSIBLE, CLASS_REJECTED, CLASS_ERROR):
             self.repository.delete_pair_comparisons(scan_id, classification)
+        # Release the write lock before the slow phases: SQLite allows one
+        # writer, and an open transaction here blocks every GUI write for the
+        # whole time signatures, frames and audio are being extracted.
+        self.repository.commit()
 
         # Reviewer-dismissed false positives are skipped in candidate
         # pairing, permanently. Dismissal is per pair — A–B being hidden
@@ -736,8 +812,7 @@ class PerceptualMatchService:
         result.candidate_files = len({f["id"] for a, b, _ in pairs for f in (a, b)})
 
         offset_pairs = [
-            (short_file, long_file, False)
-            for short_file, long_file, _ in self._offset_hits
+            (short_file, long_file, False) for short_file, long_file, _ in self._offset_hits
         ]
 
         # Ordinary pairs whose files and matching settings have not changed
@@ -774,9 +849,7 @@ class PerceptualMatchService:
         # Fingerprint only pairs this scan must actually decode
         fingerprints = {}
         if live_pairs:
-            fingerprints = self._ensure_fingerprints(
-                files, live_pairs, result, cancellation_token
-            )
+            fingerprints = self._ensure_fingerprints(files, live_pairs, result, cancellation_token)
             if cancellation_token and cancellation_token.is_cancelled():
                 self.repository.commit()
                 return result
@@ -785,9 +858,7 @@ class PerceptualMatchService:
         # the VERY_LIKELY divergence gate. Reused pairs keep the audio
         # distance that was part of their stored verdict.
         if self.config.audio_enabled:
-            self._audio = self._ensure_audio(
-                live_pairs + offset_pairs, result, cancellation_token
-            )
+            self._audio = self._ensure_audio(live_pairs + offset_pairs, result, cancellation_token)
             if cancellation_token and cancellation_token.is_cancelled():
                 self.repository.commit()
                 return result
@@ -805,6 +876,10 @@ class PerceptualMatchService:
         if not live_pairs:
             self.repository.commit()
             return result
+
+        # Release the write lock taken by the replayed rows before the
+        # comparison loop, which is CPU-bound.
+        self.repository.commit()
 
         # Compare each candidate pair on the corresponding timeline
         for i, (file_a, file_b, is_trim) in enumerate(live_pairs):
@@ -825,8 +900,10 @@ class PerceptualMatchService:
             )
             self._compare_pair(scan_id, file_a, file_b, is_trim, fingerprints, result)
             result.comparisons += 1
+            # Each comparison is CPU-bound; release the write lock between
+            # pairs so review actions are not starved behind a long batch.
+            self.repository.commit()
 
-        self.repository.commit()
         return result
 
     def _eligible_files(self, scan_id: int) -> list[dict[str, Any]]:
@@ -922,16 +999,13 @@ class PerceptualMatchService:
         done = len(signatures)
         workers = max(1, self.config.signature_workers)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                pool.submit(self._extract_signature, f, cancellation_token): f
-                for f in pending
-            }
-            for future in as_completed(futures):
-                if cancellation_token and cancellation_token.is_cancelled():
-                    for pending_future in futures:
-                        pending_future.cancel()
-                    break
-                file_row = futures[future]
+            for file_row, future in _bounded_completed(
+                pool,
+                pending,
+                lambda f: self._extract_signature(f, cancellation_token),
+                cancellation_token,
+                workers * 2,
+            ):
                 done += 1
                 self._emit_progress(
                     ProgressEvent(
@@ -1071,35 +1145,14 @@ class PerceptualMatchService:
 
         cap = self.config.signature_max_bucket_files
 
-        def _pairs_with_hits(
-            index: dict[Any, set[int]], min_hits: int
-        ) -> dict[tuple[int, int], int]:
-            """Pairs colliding on >= min_hits distinct keys, with their count.
-
-            Only qualifying pairs are materialised — the loose set holds every
-            pair seen at all, which is an order of magnitude larger.
-            """
-            loose: set[tuple[int, int]] = set()
-            counts: dict[tuple[int, int], int] = {}
-            for bucket in index.values():
-                if len(bucket) > cap:
-                    continue  # uninformative slice (e.g. uniform dark frames)
-                members = sorted(bucket)
-                for ai in range(len(members)):
-                    for bi in range(ai + 1, len(members)):
-                        pair = (members[ai], members[bi])
-                        if pair in loose:
-                            counts[pair] = counts.get(pair, 1) + 1
-                        else:
-                            loose.add(pair)
-            return {pair: hits for pair, hits in counts.items() if hits >= min_hits}
-
         # A pair must collide on >= signature_min_band_hits average-hash
         # band keys to reach stage 1 — single coincidental 16-bit-band hits
         # dominate the loose set on large collections (millions) but can
         # never produce a real match: two near-identical frames share
         # several bands, not one.
-        candidate_set = set(_pairs_with_hits(prefix_index, self.config.signature_min_band_hits))
+        candidate_set = set(
+            pairs_with_min_hits(prefix_index, cap, self.config.signature_min_band_hits)
+        )
         del prefix_index
 
         # The head-window index proposes pairs of its own — a copy behind a
@@ -1281,16 +1334,16 @@ class PerceptualMatchService:
         total = len(pending)
         workers = max(1, self.config.signature_workers)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                pool.submit(self._extract_head_bag, f, cancellation_token): f
-                for f in pending
-            }
-            for done, future in enumerate(as_completed(futures), start=1):
-                if cancellation_token and cancellation_token.is_cancelled():
-                    for pending_future in futures:
-                        pending_future.cancel()
-                    break
-                file_row = futures[future]
+            for done, (file_row, future) in enumerate(
+                _bounded_completed(
+                    pool,
+                    pending,
+                    lambda f: self._extract_head_bag(f, cancellation_token),
+                    cancellation_token,
+                    workers * 2,
+                ),
+                start=1,
+            ):
                 hashes, error = future.result()
                 if error == "cancelled":
                     continue
@@ -1307,15 +1360,21 @@ class PerceptualMatchService:
                     file_row["size"],
                     file_row["mtime_ns"],
                 )
+                # Commit per file: extraction is slow, so an open transaction
+                # would keep SQLite's single writer slot for minutes.
+                if hasattr(self.repository, "commit"):
+                    self.repository.commit()
                 self._emit_progress(
                     ProgressEvent(
                         phase="headbag",
                         completed_count=done,
                         total_count=total,
                         current_path=file_row["original_path"],
-                        message=f"Head window {done}/{total}",
+                        message=f"Matching starts {done}/{total}",
                     )
                 )
+        if hasattr(self.repository, "commit"):
+            self.repository.commit()
         return bags
 
     def _extract_head_bag(
@@ -1332,7 +1391,7 @@ class PerceptualMatchService:
             if cancellation_token:
                 cancellation_token.wait_if_paused()
                 if cancellation_token.is_cancelled():
-                    return None, "cancelled"
+                    return (), "cancelled"
             try:
                 frames = extract_gray_window(
                     Path(file_row["original_path"]),
@@ -1357,7 +1416,8 @@ class PerceptualMatchService:
         )
         if len(hashes) < _HEAD_BAG_MIN_FRAMES:
             return (), (
-                f"Head window failed for {file_row['original_path']}: {len(hashes)} usable frames"
+                f"Matching video starts failed for {file_row['original_path']}: "
+                f"{len(hashes)} usable frames"
             )
         return hashes, None
 
@@ -1735,9 +1795,7 @@ class PerceptualMatchService:
         self, file_long: dict[str, Any], file_short: dict[str, Any]
     ) -> OffsetProbeResult | None:
         """Confirm a constant timeline shift between two near-equal files."""
-        probe, _decided, _evidence = self._probe_timeline_offset_with_verdict(
-            file_long, file_short
-        )
+        probe, _decided, _evidence = self._probe_timeline_offset_with_verdict(file_long, file_short)
         return probe
 
     def _probe_timeline_offset_with_verdict(
@@ -1960,16 +2018,13 @@ class PerceptualMatchService:
         done = len(fingerprints)
         workers = max(1, self.config.signature_workers)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                pool.submit(self._extract_fingerprint, f, cancellation_token): f
-                for f in pending
-            }
-            for future in as_completed(futures):
-                if cancellation_token and cancellation_token.is_cancelled():
-                    for pending_future in futures:
-                        pending_future.cancel()
-                    break
-                file_row = futures[future]
+            for file_row, future in _bounded_completed(
+                pool,
+                pending,
+                lambda f: self._extract_fingerprint(f, cancellation_token),
+                cancellation_token,
+                workers * 2,
+            ):
                 done += 1
                 self._emit_progress(
                     ProgressEvent(
@@ -2044,16 +2099,13 @@ class PerceptualMatchService:
         done = len(sigs)
         workers = max(1, self.config.signature_workers)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                pool.submit(self._extract_audio, f, cancellation_token): f
-                for f in pending
-            }
-            for future in as_completed(futures):
-                if cancellation_token and cancellation_token.is_cancelled():
-                    for pending_future in futures:
-                        pending_future.cancel()
-                    break
-                file_row = futures[future]
+            for file_row, future in _bounded_completed(
+                pool,
+                pending,
+                lambda f: self._extract_audio(f, cancellation_token),
+                cancellation_token,
+                workers * 2,
+            ):
                 done += 1
                 self._emit_progress(
                     ProgressEvent(
@@ -2566,7 +2618,13 @@ class PerceptualMatchService:
             sig_a = self._audio.get(file_a["id"])
             sig_b = self._audio.get(file_b["id"])
             if sig_a and sig_b:
-                audio_dist = audio_distance(sig_a, sig_b, self.config.audio_bands)
+                audio_dist = audio_distance(
+                    sig_a,
+                    sig_b,
+                    self.config.audio_bands,
+                    float(file_a.get("_duration") or 0.0),
+                    float(file_b.get("_duration") or 0.0),
+                )
                 if audio_dist > self.config.audio_divergence_threshold:
                     classification = CLASS_POSSIBLE
                     result.very_likely -= 1
@@ -2792,13 +2850,16 @@ class PerceptualMatchService:
         audio_dist: float | None = None
         if classification == CLASS_VERY_LIKELY:
             short_file, long_file = (
-                (file_a, file_b)
-                if file_a["_duration"] <= file_b["_duration"]
-                else (file_b, file_a)
+                (file_a, file_b) if file_a["_duration"] <= file_b["_duration"] else (file_b, file_a)
             )
             sig_s = self._audio.get(short_file["id"])
             sig_l = self._audio.get(long_file["id"])
             if sig_s and sig_l:
+                speed_scale = (
+                    long_file["_duration"] / short_file["_duration"]
+                    if offset_mode == "speed" and short_file["_duration"]
+                    else 1.0
+                )
                 audio_dist = audio_distance_shifted(
                     sig_s,
                     sig_l,
@@ -2808,6 +2869,7 @@ class PerceptualMatchService:
                     offset_seconds,
                     self.config.audio_window_seconds,
                     self.config.audio_windows,
+                    time_scale=speed_scale,
                 )
                 if audio_dist > self.config.audio_divergence_threshold:
                     classification = CLASS_POSSIBLE

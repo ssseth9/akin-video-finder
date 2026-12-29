@@ -11,6 +11,7 @@ Dependency-free: FFmpeg decodes to raw PCM, NumPy does the FFT.
 """
 
 import logging
+import struct
 import subprocess
 import time
 from pathlib import Path
@@ -23,7 +24,65 @@ from akin_video_finder.metadata.frames import run_ffmpeg_bounded
 logger = logging.getLogger(__name__)
 
 # Bump when the extraction/quantization changes
-AUDIO_ALGORITHM_VERSION = "spec32-v1"
+AUDIO_ALGORITHM_VERSION = "spec32-v2"
+
+_AUDIO_SIGNATURE_MAGIC = b"AVAS"
+_AUDIO_SIGNATURE_FORMAT_VERSION = 1
+_AUDIO_HEADER = struct.Struct("<4sBHHf")
+
+
+def encode_audio_signature(
+    starts: list[float],
+    vectors: list[np.ndarray],
+    bands: int,
+    window_seconds: float,
+) -> bytes:
+    """Pack window start times and band vectors into a versioned blob."""
+    header = _AUDIO_HEADER.pack(
+        _AUDIO_SIGNATURE_MAGIC,
+        _AUDIO_SIGNATURE_FORMAT_VERSION,
+        len(vectors),
+        bands,
+        window_seconds,
+    )
+    start_bytes = np.asarray(starts, dtype=np.float32).tobytes()
+    vector_bytes = b"".join(np.asarray(v, dtype=np.uint8).tobytes() for v in vectors)
+    return header + start_bytes + vector_bytes
+
+
+def decode_audio_signature(
+    signature: bytes, bands: int
+) -> tuple[np.ndarray, np.ndarray, float] | None:
+    """Parse a signature blob into (starts, vectors, window_seconds).
+
+    Legacy blobs (bare uint8 window vectors without a header) are accepted so
+    old tests and stored rows still compare; callers that know the duration
+    can rebuild their starts. Returns None for an empty or malformed blob.
+    """
+    if not signature:
+        return None
+    if signature[:4] == _AUDIO_SIGNATURE_MAGIC:
+        if len(signature) < _AUDIO_HEADER.size:
+            return None
+        _, version, count, blob_bands, window_seconds = _AUDIO_HEADER.unpack_from(signature)
+        if version != _AUDIO_SIGNATURE_FORMAT_VERSION or blob_bands != bands or count == 0:
+            return None
+        start_end = _AUDIO_HEADER.size + count * 4
+        vector_end = start_end + count * bands
+        if len(signature) < vector_end:
+            return None
+        starts = np.frombuffer(signature, dtype="<f4", count=count, offset=_AUDIO_HEADER.size)
+        vectors = np.frombuffer(
+            signature, dtype=np.uint8, count=count * bands, offset=start_end
+        ).reshape(count, bands)
+        return np.asarray(starts, dtype=np.float64), vectors, float(window_seconds)
+    if len(signature) % bands:
+        return None
+    count = len(signature) // bands
+    if count == 0:
+        return None
+    vectors = np.frombuffer(signature, dtype=np.uint8).reshape(count, bands)
+    return np.asarray([], dtype=np.float64), vectors, 0.0
 
 
 def audio_window_starts(
@@ -139,6 +198,7 @@ def extract_audio_signature(
     # so marked files still get decoded rather than skipped
     starts = audio_window_starts(duration_seconds, windows, window_seconds)
     vectors: list[np.ndarray] = []
+    used_starts: list[float] = []
     consecutive_failures = 0
     for t in starts:
         pcm = _decode_pcm(
@@ -159,23 +219,61 @@ def extract_audio_signature(
             continue
         consecutive_failures = 0
         vectors.append(_band_energies(pcm, sample_rate, bands))
+        used_starts.append(t)
     if not vectors:
         return None, 0, f"Audio signature failed for {file_path}: no window decoded"
-    return b"".join(v.tobytes() for v in vectors), len(vectors), None
+    return (
+        encode_audio_signature(used_starts, vectors, bands, window_seconds),
+        len(vectors),
+        None,
+    )
 
 
-def audio_distance(sig_a: bytes, sig_b: bytes, bands: int) -> float:
-    """Mean band distance between two signatures over aligned windows.
+def audio_distance(
+    sig_a: bytes,
+    sig_b: bytes,
+    bands: int,
+    duration_a: float | None = None,
+    duration_b: float | None = None,
+) -> float:
+    """Mean band distance between two signatures by normalized position.
 
-    Windows are normalized-position aligned like frame fingerprints:
-    window i of the shorter maps to the nearest window of the longer.
+    When start times are stored (the current format), each window maps to
+    its nearest neighbour by fraction of the file duration, so a missing
+    window in the middle of one file does not shift all later comparisons.
+    Legacy bare-vector signatures fall back to index alignment.
     Returns [0,1]; 1.0 when either signature is empty.
     """
-    n_a, n_b = len(sig_a) // bands, len(sig_b) // bands
+    decoded_a = decode_audio_signature(sig_a, bands)
+    decoded_b = decode_audio_signature(sig_b, bands)
+    if decoded_a is None or decoded_b is None:
+        return 1.0
+    starts_a, a, _ = decoded_a
+    starts_b, b, _ = decoded_b
+    if len(starts_a) and len(starts_b) and duration_a and duration_b:
+        best_diffs: list[float] = []
+        if len(a) <= len(b):
+            short_start, short_vec = starts_a, a
+            long_start, long_vec = starts_b, b
+            short_dur, long_dur = duration_a, duration_b
+        else:
+            short_start, short_vec = starts_b, b
+            long_start, long_vec = starts_a, a
+            short_dur, long_dur = duration_b, duration_a
+        if short_dur > 0 and long_dur > 0:
+            for i, start in enumerate(short_start):
+                target = float(start) / short_dur
+                j = int(np.argmin(np.abs(long_start / long_dur - target)))
+                best_diffs.append(
+                    float(
+                        np.abs(short_vec[i].astype(np.int16) - long_vec[j].astype(np.int16)).mean()
+                        / 255.0
+                    )
+                )
+            return float(np.mean(best_diffs)) if best_diffs else 1.0
+    n_a, n_b = len(a), len(b)
     if n_a == 0 or n_b == 0:
         return 1.0
-    a = np.frombuffer(sig_a, dtype=np.uint8).reshape(n_a, bands)
-    b = np.frombuffer(sig_b, dtype=np.uint8).reshape(n_b, bands)
     s, longer = (a, b) if n_a <= n_b else (b, a)
     js = np.rint(np.arange(len(s)) * (len(longer) - 1) / max(1, len(s) - 1)).astype(int)
     return float(np.abs(s.astype(np.int16) - longer[js].astype(np.int16)).mean() / 255.0)
@@ -190,32 +288,35 @@ def audio_distance_shifted(
     offset_seconds: float,
     window_seconds: float,
     windows: int,
+    time_scale: float = 1.0,
 ) -> float:
     """Mean band distance for a known timeline offset.
 
     Window i of A is matched to the B window whose start time is nearest
-    to A's start plus ``offset_seconds``. Windows with no overlap are
-    skipped. Returns [0,1]; 1.0 when either signature is empty or no
-    window overlaps.
+    to A's start * time_scale + offset. ``time_scale`` is 1.0 for a trim
+    and the duration ratio for a re-timed (speed) copy. Windows with no
+    overlap are skipped. Returns [0,1]; 1.0 when either signature is empty
+    or no window overlaps.
     """
-    n_a, n_b = len(sig_a) // bands, len(sig_b) // bands
-    if n_a == 0 or n_b == 0:
+    decoded_a = decode_audio_signature(sig_a, bands)
+    decoded_b = decode_audio_signature(sig_b, bands)
+    if decoded_a is None or decoded_b is None:
         return 1.0
-    a = np.frombuffer(sig_a, dtype=np.uint8).reshape(n_a, bands)
-    b = np.frombuffer(sig_b, dtype=np.uint8).reshape(n_b, bands)
-    starts_a = audio_window_starts(duration_a, windows, window_seconds)[:n_a]
-    starts_b = np.asarray(audio_window_starts(duration_b, windows, window_seconds)[:n_b])
+    starts_a, a, _ = decoded_a
+    starts_b, b, _ = decoded_b
+    if len(starts_a) == 0:
+        starts_a = np.asarray(audio_window_starts(duration_a, windows, window_seconds)[: len(a)])
     if len(starts_b) == 0:
+        starts_b = np.asarray(audio_window_starts(duration_b, windows, window_seconds)[: len(b)])
+    if len(starts_b) == 0 or len(starts_a) == 0:
         return 1.0
     diffs: list[float] = []
     for i, start in enumerate(starts_a):
-        target = start + offset_seconds
+        target = float(start) * time_scale + offset_seconds
         j = int(np.argmin(np.abs(starts_b - target)))
         if abs(float(starts_b[j]) - target) > window_seconds:
             continue
-        diffs.append(
-            float(np.abs(a[i].astype(np.int16) - b[j].astype(np.int16)).mean() / 255.0)
-        )
+        diffs.append(float(np.abs(a[i].astype(np.int16) - b[j].astype(np.int16)).mean() / 255.0))
     if not diffs:
         return 1.0
     return float(np.mean(diffs))

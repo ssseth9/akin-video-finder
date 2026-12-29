@@ -16,11 +16,7 @@ import pytest
 
 from akin_video_finder.reporting import sheets
 
-PNG = (
-    b"\x89PNG\r\n\x1a\n"
-    + b"\x00" * 8
-    + b"\x00\x00\x00\x00IEND\xaeB`\x82"
-)
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + b"\x00\x00\x00\x00IEND\xaeB`\x82"
 
 
 class FakeFfmpeg:
@@ -46,9 +42,7 @@ class FakeFfmpeg:
                 Path(args[-1]).write_bytes(b"jpeg")
             return subprocess.CompletedProcess(args, 0 if self.xstack_ok else 1, b"", b"boom")
 
-        positions = [
-            float(args[index + 1]) for index, arg in enumerate(args) if arg == "-ss"
-        ]
+        positions = [float(args[index + 1]) for index, arg in enumerate(args) if arg == "-ss"]
         outputs = [Path(arg) for arg in args if arg.endswith(".png")]
         stalled = False
         for position, output in zip(positions, outputs, strict=True):
@@ -67,11 +61,7 @@ class FakeFfmpeg:
         return [c for c in self.calls if "xstack=inputs" not in " ".join(c)]
 
     def batch_calls(self) -> list[list[str]]:
-        return [
-            c
-            for c in self.tile_calls()
-            if sum(1 for arg in c if arg == "-i") > 1
-        ]
+        return [c for c in self.tile_calls() if sum(1 for arg in c if arg == "-i") > 1]
 
     def timestamps(self) -> list[float]:
         return [
@@ -148,9 +138,7 @@ def test_the_batch_maps_the_video_and_not_the_cover_art(tmp_path, fake):
             assert f"[{slot}:V:0]scale=" in graph
 
     # A hole retried alone uses the plain map form
-    retries = [
-        c for c in ffmpeg.tile_calls() if sum(1 for arg in c if arg == "-i") == 1
-    ]
+    retries = [c for c in ffmpeg.tile_calls() if sum(1 for arg in c if arg == "-i") == 1]
     for call in retries:
         assert call[call.index("-map") + 1] == "0:V:0"
 
@@ -166,9 +154,7 @@ def test_one_stalled_tile_still_produces_the_sheet(tmp_path, fake):
     xstack = next(c for c in ffmpeg.calls if "xstack=inputs" in " ".join(c))
     assert xstack.count("-i") == sheets.SHEET_COLUMNS * sheets.SHEET_ROWS
     # The stalled sample was retried in its own process, not left to the fill
-    retries = [
-        c for c in ffmpeg.tile_calls() if sum(1 for arg in c if arg == "-i") == 1
-    ]
+    retries = [c for c in ffmpeg.tile_calls() if sum(1 for arg in c if arg == "-i") == 1]
     assert len(retries) == 1
     assert float(retries[0][retries[0].index("-ss") + 1]) == round(position, 3)
 
@@ -179,9 +165,7 @@ def test_a_truncated_tile_is_retried_before_the_fill(tmp_path, fake):
     ffmpeg.truncated = {round(position, 3)}
 
     assert _render(tmp_path)
-    retries = [
-        c for c in ffmpeg.tile_calls() if sum(1 for arg in c if arg == "-i") == 1
-    ]
+    retries = [c for c in ffmpeg.tile_calls() if sum(1 for arg in c if arg == "-i") == 1]
     assert len(retries) == 1
     assert float(retries[0][retries[0].index("-ss") + 1]) == round(position, 3)
 
@@ -195,9 +179,7 @@ def test_memory_heavy_files_keep_single_input_extraction(tmp_path, fake, monkeyp
     assert len(ffmpeg.tile_calls()) == sheets.SHEET_COLUMNS * sheets.SHEET_ROWS
 
 
-def test_a_batch_that_marks_the_file_slow_falls_back_within_the_sheet(
-    tmp_path, fake, monkeypatch
-):
+def test_a_batch_that_marks_the_file_slow_falls_back_within_the_sheet(tmp_path, fake, monkeypatch):
     ffmpeg = fake()
     state = {"heavy": False}
     monkeypatch.setattr(sheets, "ffmpeg_pathological", lambda _path: state["heavy"])

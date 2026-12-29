@@ -108,9 +108,7 @@ def _window(tmp_path):
     config = Config(roots=[RootConfig(path=str(tmp_path))])
     config = replace(
         config,
-        reporting=replace(
-            config.reporting, output_directory=str(tmp_path / "reports")
-        ),
+        reporting=replace(config.reporting, output_directory=str(tmp_path / "reports")),
     )
     repo = DatabaseRepository(tmp_path / "v.db")
     win = gui_app.MainWindow(config, repo, tmp_path / "config.toml")
@@ -118,9 +116,7 @@ def _window(tmp_path):
     return win, repo
 
 
-def test_the_inset_moves_the_bottom_and_keeps_the_top_margin(
-    qapp, tmp_path, monkeypatch
-):
+def test_the_inset_moves_the_bottom_and_keeps_the_top_margin(qapp, tmp_path, monkeypatch):
     win, repo = _window(tmp_path)
     try:
         assert win.centralWidget().layout().contentsMargins().top() == 8

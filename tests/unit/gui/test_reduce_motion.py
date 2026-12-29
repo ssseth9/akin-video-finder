@@ -30,9 +30,7 @@ def _window(tmp_path, *, reduce_motion: bool):
     )
     cfg = replace(
         cfg,
-        reporting=replace(
-            cfg.reporting, output_directory=str(tmp_path / "reports")
-        ),
+        reporting=replace(cfg.reporting, output_directory=str(tmp_path / "reports")),
     )
     repo = DatabaseRepository(tmp_path / "v.db")
     win = gui_app.MainWindow(cfg, repo, tmp_path / "config.toml", defer_review=True)

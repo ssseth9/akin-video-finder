@@ -47,9 +47,7 @@ class TestConsensusCrop:
         assert calls[1] == 12.0
         assert calls[2] >= 46.0
 
-    def test_origin_within_two_pixels_agrees(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_origin_within_two_pixels_agrees(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _fake_probe(
             monkeypatch,
             [(160, 90, 0, 10), (160, 90, 2, 8), (160, 90, 1, 12)],
@@ -57,36 +55,24 @@ class TestConsensusCrop:
         result = frames.detect_crop(Path("clip.mp4"), 60.0, frame_width=160, frame_height=110)
         assert result == "crop=160:90:0:10"
 
-    def test_side_disagreement_returns_none(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_side_disagreement_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _fake_probe(
             monkeypatch,
             [(160, 90, 0, 10), (160, 90, 0, 10), (160, 80, 0, 15)],
         )
-        assert frames.detect_crop(
-            Path("clip.mp4"), 60.0, frame_width=160, frame_height=110
-        ) is None
+        assert frames.detect_crop(Path("clip.mp4"), 60.0, frame_width=160, frame_height=110) is None
 
-    def test_missing_side_probe_returns_none(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_missing_side_probe_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _fake_probe(monkeypatch, [(160, 90, 0, 10), None, (160, 90, 0, 10)])
-        assert frames.detect_crop(
-            Path("clip.mp4"), 60.0, frame_width=160, frame_height=110
-        ) is None
+        assert frames.detect_crop(Path("clip.mp4"), 60.0, frame_width=160, frame_height=110) is None
 
-    def test_short_video_skips_consensus(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_short_video_skips_consensus(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls = _fake_probe(monkeypatch, [(160, 90, 0, 10)])
         result = frames.detect_crop(Path("clip.mp4"), 4.0, frame_width=160, frame_height=110)
         assert result == "crop=160:90:0:10"
         assert len(calls) == 1
 
-    def test_unknown_dimensions_skip_detection(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_unknown_dimensions_skip_detection(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls = _fake_probe(monkeypatch, [(160, 90, 0, 10)])
         assert frames.detect_crop(Path("clip.mp4"), 60.0) is None
         assert calls == []

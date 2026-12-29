@@ -26,7 +26,7 @@ class _FileTime(ctypes.Structure):
     ]
 
     def value(self) -> int:
-        return (self.high << 32) | self.low
+        return (int(self.high) << 32) | int(self.low)
 
 
 def _system_times() -> tuple[int, int, int] | None:

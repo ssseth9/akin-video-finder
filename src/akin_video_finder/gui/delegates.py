@@ -99,6 +99,13 @@ class CheckDelegate(QStyledItemDelegate):
         index: QModelIndex | QPersistentModelIndex,
     ) -> bool:
         if event.type() == QEvent.Type.MouseButtonRelease:
+            button = getattr(event, "button", lambda: None)()
+            if button != Qt.MouseButton.LeftButton:
+                return super().editorEvent(event, model, option, index)
+            box = self._box_for(option.rect).adjusted(-4, -4, 4, 4)
+            position = getattr(event, "position", lambda: None)()
+            if position is not None and not box.contains(position):
+                return super().editorEvent(event, model, option, index)
             state = index.data(Qt.ItemDataRole.CheckStateRole)
             if state is not None and (index.flags() & Qt.ItemFlag.ItemIsUserCheckable):
                 model.setData(

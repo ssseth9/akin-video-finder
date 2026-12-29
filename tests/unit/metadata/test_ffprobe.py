@@ -160,10 +160,18 @@ class TestProbeFile:
     """Tests for probe_file function."""
 
     def test_nonexistent_file(self, tmp_path: Path) -> None:
-        """Test probing a non-existent file."""
-        result = probe_file(tmp_path / "nonexistent.mp4")
-        assert result.status == ProbeStatus.FAILED
-        assert result.error_category == "execution_error"
+        """Probing a missing file fails without depending on installed FFprobe."""
+        import shutil
+
+        ffprobe = shutil.which("ffprobe")
+        if ffprobe is None:
+            result = probe_file(tmp_path / "nonexistent.mp4")
+            assert result.status == ProbeStatus.FAILED
+            assert result.error_category == "executable_not_found"
+        else:
+            result = probe_file(tmp_path / "nonexistent.mp4", ffprobe_path=ffprobe)
+            assert result.status == ProbeStatus.FAILED
+            assert result.error_category == "execution_error"
 
     def test_regular_file_not_video(self, tmp_path: Path) -> None:
         """Test probing a non-video file."""
@@ -204,13 +212,7 @@ def test_probe_timeout_kills_the_child(tmp_path: Path, monkeypatch) -> None:
 def test_rotation_reads_side_data_list() -> None:
     """ffprobe emits display-matrix rotation under side_data_list."""
     assert (
-        parse_rotation(
-            {
-                "side_data_list": [
-                    {"side_data_type": "Display Matrix", "rotation": 90}
-                ]
-            }
-        )
+        parse_rotation({"side_data_list": [{"side_data_type": "Display Matrix", "rotation": 90}]})
         == 90
     )
 

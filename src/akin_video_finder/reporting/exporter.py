@@ -12,6 +12,17 @@ if TYPE_CHECKING:
     from akin_video_finder.configuration.models import Config
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_text(value: Any) -> str:
+    """Escape text cells that spreadsheet software would treat as formulas."""
+    text = "" if value is None else str(value)
+    if text.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + text
+    return text
+
+
 def _evidence_value(raw: str | None) -> Any:
     """The stored evidence as JSON, falling back to the raw text.
 
@@ -73,12 +84,13 @@ def export_json_report(
         raise ValueError(f"Scan {scan_id} not found")
 
     roots = repository.get_all_roots()
+    probes_by_file = repository.get_all_probe_metadata()
 
     files_data = []
     for root in roots:
         files = repository.get_files_for_root(root["id"])
         for file in files:
-            probe = repository.get_probe_metadata(file["id"])
+            probe = probes_by_file.get(file["id"])
             file_data = {
                 "id": file["id"],
                 "root_id": file["root_id"],
@@ -207,35 +219,35 @@ def export_csv_report(repository: DatabaseRepository, scan_id: int) -> str:
             target.setdefault(comparison["file_b_id"], comparison["id"])
 
     # Write file rows
-    for root in roots.values():
-        root_id = [r["id"] for r in repository.get_all_roots() if r["original_path"] == root][0]
+    probes_by_file = repository.get_all_probe_metadata()
+    for root_id, root_path in roots.items():
         files = repository.get_files_for_root(root_id)
         for file in files:
-            probe = repository.get_probe_metadata(file["id"])
+            probe = probes_by_file.get(file["id"])
             row = [
                 file["id"],
-                roots.get(file["root_id"], ""),
-                file["original_path"],
-                file["file_name"],
-                file["extension"],
+                _csv_text(root_path),
+                _csv_text(file["original_path"]),
+                _csv_text(file["file_name"]),
+                _csv_text(file["extension"]),
                 file["size"],
-                file["presence"],
-                probe["status"] if probe else "",
-                probe["container_format_name"] if probe else "",
+                _csv_text(file["presence"]),
+                _csv_text(probe["status"] if probe else ""),
+                _csv_text(probe["container_format_name"] if probe else ""),
                 probe["container_duration"] if probe else "",
                 probe["video_stream_count"] if probe else "",
                 probe["audio_stream_count"] if probe else "",
-                probe["primary_video_codec"] if probe else "",
+                _csv_text(probe["primary_video_codec"] if probe else ""),
                 probe["primary_video_width"] if probe else "",
                 probe["primary_video_height"] if probe else "",
                 probe["primary_video_fps"] if probe else "",
-                probe["primary_audio_codec"] if probe else "",
-                probe["error_category"] if probe else "",
-                probe["error_message"] if probe else "",
+                _csv_text(probe["primary_audio_codec"] if probe else ""),
+                _csv_text(probe["error_category"] if probe else ""),
+                _csv_text(probe["error_message"] if probe else ""),
                 file_to_exact.get(file["id"], ""),
                 file_to_perceptual.get(file["id"], ""),
                 "yes" if file["is_symlink"] else "",
-                file["link_target"] or "",
+                _csv_text(file["link_target"] or ""),
             ]
             writer.writerow(row)
 

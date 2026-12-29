@@ -28,7 +28,10 @@ from akin_video_finder.metadata.frames import (
 )
 
 FFMPEG = shutil.which("ffmpeg")
-pytestmark = pytest.mark.skipif(FFMPEG is None, reason="ffmpeg required")
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(FFMPEG is None, reason="ffmpeg required"),
+]
 
 
 def _make_video(path, size="640x360", duration=6):

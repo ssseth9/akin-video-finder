@@ -53,6 +53,7 @@ TOKENS: dict[str, tuple[str, str]] = {
     "danger": ("#b42318", "#ff9b94"),
     "danger_fill": ("#da3633", "#da3633"),
     "danger_soft": ("rgba(218,54,51,0.10)", "rgba(255,123,114,0.12)"),
+    "danger_outline": ("rgba(180,35,24,0.28)", "rgba(255,155,148,0.28)"),
     "info": ("#0969da", "#4fc1ff"),
     "info_soft": ("rgba(9,105,218,0.10)", "rgba(79,193,255,0.12)"),
     "info_outline": ("rgba(9,105,218,0.28)", "rgba(79,193,255,0.28)"),
@@ -122,6 +123,7 @@ def set_high_contrast(enabled: bool) -> None:
     else:
         TOKENS.clear()
         TOKENS.update(_DEFAULT_TOKENS)
+
 
 # Point sizes are not used: the review's scale is in pixels.  Qt's QSS accepts
 # integer px sizes only, so the 11.5px hint row from the mockup rounds to 11.
@@ -323,6 +325,11 @@ def badge_style(kind: str) -> str:
         return (
             f"QLabel{{{base}background:transparent;"
             f"color:{token('success_text')};border:1px solid {token('success_outline')};}}"
+        )
+    if kind == "recommended_remove":
+        return (
+            f"QLabel{{{base}background:transparent;"
+            f"color:{token('danger')};border:1px solid {token('danger_outline')};}}"
         )
     if kind == "kept":
         return (

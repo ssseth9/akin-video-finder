@@ -31,9 +31,7 @@ def _window(tmp_path, qapp, monkeypatch):
     cfg = Config(roots=[RootConfig(path=str(tmp_path))])
     cfg = replace(
         cfg,
-        reporting=replace(
-            cfg.reporting, output_directory=str(tmp_path / "reports")
-        ),
+        reporting=replace(cfg.reporting, output_directory=str(tmp_path / "reports")),
     )
     repo = DatabaseRepository(tmp_path / "v.db")
     scan_id = repo.create_scan("test")

@@ -47,7 +47,9 @@ _FINGERPRINT_IGNORED_MATCHING = ("ffmpeg_path", "frame_timeout_seconds", "signat
 # v3: the coarse candidate tier and its two settings are gone, so a payload
 # from v2 was computed over a different set of keys and described a scan that
 # searched a different candidate space.
-FINGERPRINT_VERSION = "v3"
+# v4: include_hidden is now part of the payload; hidden files change what a
+# scan finds, so a config that toggles it is a different result set.
+FINGERPRINT_VERSION = "v4"
 
 
 def config_fingerprint(config: Config) -> str:
@@ -77,6 +79,7 @@ def config_fingerprint(config: Config) -> str:
         config.include_patterns,
         config.exclude_patterns,
         config.follow_symlinks,
+        config.include_hidden,
         matching,
     ]
     if config.min_size_bytes or config.max_size_bytes or config.include_path_contains:
@@ -170,9 +173,7 @@ class ScanService:
         self.config = replace(
             self.config,
             ffprobe=replace(self.config.ffprobe, worker_count=probe_workers),
-            matching=replace(
-                self.config.matching, signature_workers=signature_workers
-            ),
+            matching=replace(self.config.matching, signature_workers=signature_workers),
         )
         logger.info(
             "Scan worker cap: %d probe, %d signature (configured %d/%d)",
@@ -186,6 +187,10 @@ class ScanService:
             application_version=__version__,
             config_fingerprint=self._compute_config_fingerprint(),
         )
+        # Commit at once: SQLite has one writer, and an open write transaction
+        # held through discovery, probing and matching makes every review
+        # action in the GUI fail with "database is locked" for the whole scan.
+        self.repository.commit()
 
         self._emit_progress(
             ProgressEvent(
@@ -217,6 +222,7 @@ class ScanService:
                         cache_hits=cache_hits,
                         error_summary="; ".join(errors),
                     )
+                    self.repository.commit()
                     return {
                         "scan_id": scan_id,
                         "status": ScanStatus.INTERRUPTED.value,
@@ -297,6 +303,7 @@ class ScanService:
                 cache_hits=cache_hits,
                 error_summary="; ".join(errors) if errors else None,
             )
+            self.repository.commit()
 
             self._emit_progress(
                 ProgressEvent(
@@ -340,6 +347,20 @@ class ScanService:
                 "errors": errors,
             }
 
+        except KeyboardInterrupt:
+            logger.warning("Scan interrupted")
+            self.repository.update_scan_status(
+                scan_id,
+                ScanStatus.INTERRUPTED,
+                total_files=total_files,
+                present_files=present_files,
+                missing_files=missing_files,
+                error_files=error_files,
+                cache_hits=cache_hits,
+                error_summary="; ".join(errors) if errors else "Interrupted",
+            )
+            self.repository.commit()
+            raise
         except Exception as e:
             logger.exception("Scan failed")
             self.repository.update_scan_status(
@@ -352,6 +373,7 @@ class ScanService:
                 cache_hits=cache_hits,
                 error_summary=str(e),
             )
+            self.repository.commit()
             raise
 
     def _scan_root(self, scan_id: int, root_config: RootConfig) -> RootScanStats:
@@ -378,6 +400,7 @@ class ScanService:
 
         # Create root scan state
         root_scan_state_id = self.repository.create_root_scan_state(scan_id, root_id, availability)
+        self.repository.commit()
 
         self._emit_progress(
             ProgressEvent(
@@ -395,6 +418,7 @@ class ScanService:
                 discovery_completed=False,
                 error_message="Root unavailable",
             )
+            self.repository.commit()
             return RootScanStats(errors=[f"Root unavailable: {root_path}"])
 
         # Discover files
@@ -425,13 +449,29 @@ class ScanService:
                 error_message=str(e),
                 availability=RootAvailability.UNAVAILABLE.value,
             )
+            self.repository.commit()
             return RootScanStats(errors=[str(e)])
 
-        # Mark discovery complete
-        self.repository.update_root_scan_state(root_scan_state_id, discovery_completed=True)
+        # Mark discovery complete only when no subtree was skipped.
+        discovery_complete = not scanner.discovery_incomplete
+        if discovery_complete:
+            self.repository.update_root_scan_state(root_scan_state_id, discovery_completed=True)
+        else:
+            self.repository.update_root_scan_state(
+                root_scan_state_id,
+                discovery_completed=False,
+                error_message="; ".join(scanner.discovery_errors[:5]),
+            )
+        self.repository.commit()
 
         # Process discovered files
-        return self._process_files(scan_id, root_id, discovered_files, root_config.path)
+        return self._process_files(
+            scan_id,
+            root_id,
+            discovered_files,
+            root_config.path,
+            discovery_complete=discovery_complete,
+        )
 
     def _process_files(
         self,
@@ -439,6 +479,7 @@ class ScanService:
         root_id: int,
         discovered_files: list[DiscoveredFile],
         root_path: str | None = None,
+        discovery_complete: bool = True,
     ) -> RootScanStats:
         """Process discovered files.
 
@@ -462,42 +503,57 @@ class ScanService:
             f["normalized_path_key"]: f for f in self.repository.get_files_for_root(root_id)
         }
 
-        # Decide and probe before touching the database. ffprobe is a
-        # process spawn per file (~100 ms on Windows) and used to run
-        # serially, even though ffprobe.worker_count existed for exactly
-        # this — only the evaluator honoured it. The decisions read cached
-        # rows only, so a cancelled probe phase leaves no half-written
-        # state: rows are created in the apply loop, next to their
-        # metadata, in one transaction each.
-        probe_targets = [
-            discovered_file
-            for discovered_file in discovered_files
-            if self._needs_probe(discovered_file, previous_files)
-        ]
-        probes = self._probe_files(probe_targets, root_path)
+        # Probe one bounded window at a time and apply it before probing the
+        # next. A whole-root probe map retained every ProbeResult in memory.
+        window = max(self.config.ffprobe.worker_count * 4, 8)
+        for start in range(0, total_files, window):
+            chunk = discovered_files[start : start + window]
+            probe_targets = [
+                discovered_file
+                for discovered_file in chunk
+                if self._needs_probe(discovered_file, previous_files)
+            ]
+            probes = self._probe_files(
+                probe_targets,
+                root_path,
+                progress_offset=start,
+                progress_total=total_files,
+            )
 
-        for discovered_file in discovered_files:
-            self.cancellation_token.wait_if_paused()
-            if self.cancellation_token.is_cancelled():
-                break
+            for discovered_file in chunk:
+                self.cancellation_token.wait_if_paused()
+                if self.cancellation_token.is_cancelled():
+                    break
 
-            try:
-                stats = self._process_file(
-                    scan_id,
-                    root_id,
-                    discovered_file,
-                    previous_files,
-                    probes.get(discovered_file.normalized_path_key),
-                )
+                self.repository.conn.execute("SAVEPOINT scan_file")
+                try:
+                    stats = self._process_file(
+                        scan_id,
+                        root_id,
+                        discovered_file,
+                        previous_files,
+                        probes.get(discovered_file.normalized_path_key),
+                    )
+                except Exception as e:
+                    self.repository.conn.execute("ROLLBACK TO scan_file")
+                    self.repository.conn.execute("RELEASE scan_file")
+                    self.repository.commit()
+                    error_msg = f"Error processing {discovered_file.original_path}: {e}"
+                    logger.error(error_msg)
+                    errors.append(error_msg)
+                    error_files += 1
+                    continue
+                else:
+                    self.repository.conn.execute("RELEASE scan_file")
+                    self.repository.commit()
                 present_files += stats["present"]
                 missing_files += stats["missing"]
                 error_files += stats["error"]
                 cache_hits += stats["cache_hit"]
-            except Exception as e:
-                error_msg = f"Error processing {discovered_file.original_path}: {e}"
-                logger.error(error_msg)
-                errors.append(error_msg)
-                error_files += 1
+                if stats.get("error_message"):
+                    errors.append(stats["error_message"])
+            if self.cancellation_token.is_cancelled():
+                break
 
         # Close the probing phase even when every file was a cache hit
         self._emit_progress(
@@ -513,7 +569,7 @@ class ScanService:
         # Mark previously seen but not discovered files as missing. A
         # cancelled walk is partial, so its absent keys mean "not looked at",
         # not "deleted".
-        if not self.cancellation_token.is_cancelled():
+        if not self.cancellation_token.is_cancelled() and discovery_complete:
             discovered_keys = {f.normalized_path_key for f in discovered_files}
             for key, cached_file in previous_files.items():
                 if (
@@ -522,6 +578,7 @@ class ScanService:
                 ):
                     self.repository.mark_file_missing(cached_file["id"], scan_id)
                     missing_files += 1
+            self.repository.commit()
 
         return RootScanStats(
             total_files=total_files,
@@ -549,6 +606,9 @@ class ScanService:
         self,
         targets: list[DiscoveredFile],
         root_path: str | None = None,
+        *,
+        progress_offset: int = 0,
+        progress_total: int | None = None,
     ) -> dict[str, ProbeResult | None]:
         """Probe files on the configured pool, keyed by normalized path.
 
@@ -566,7 +626,7 @@ class ScanService:
         ffprobe_path = self.config.ffprobe.executable_path
         timeout_seconds = self.config.ffprobe.timeout_seconds
         max_stderr_bytes = self.config.ffprobe.max_stderr_bytes
-        total = len(targets)
+        total = progress_total if progress_total is not None else len(targets)
         window = max(workers * 4, 8)
 
         def _probe(discovered_file: DiscoveredFile) -> ProbeResult | None:
@@ -590,7 +650,7 @@ class ScanService:
                     return None
 
         results: dict[str, ProbeResult | None] = {}
-        done = 0
+        done = progress_offset
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for start in range(0, total, window):
                 self.cancellation_token.wait_if_paused()
@@ -621,7 +681,7 @@ class ScanService:
         discovered_file: DiscoveredFile,
         previous_files: dict[str, Any],
         probe_result: ProbeResult | None,
-    ) -> dict[str, int]:
+    ) -> dict[str, Any]:
         """Store one file row and its probe result in a single transaction.
 
         Args:
@@ -699,8 +759,16 @@ class ScanService:
         if probe_result is None:
             if cached_probe:
                 self.repository.delete_probe_metadata(file_id)
-            self.repository.commit()
-            return {"present": 1, "missing": 0, "error": 1, "cache_hit": 0}
+            return {
+                "present": 1,
+                "missing": 0,
+                "error": 1,
+                "cache_hit": 0,
+                "error_message": (
+                    f"Could not read video details for {discovered_file.original_path}: "
+                    "FFprobe returned no result"
+                ),
+            }
 
         # Store probe result
         if cached_probe:
@@ -822,12 +890,22 @@ class ScanService:
                 else None,
             )
 
-        self.repository.commit()
-
         if probe_result.status == ProbeStatus.SUCCESS:
             return {"present": 1, "missing": 0, "error": 0, "cache_hit": 0}
-        else:
-            return {"present": 1, "missing": 0, "error": 1, "cache_hit": 0}
+        detail = (
+            probe_result.error_message
+            or probe_result.error_category
+            or probe_result.status.value
+        )
+        return {
+            "present": 1,
+            "missing": 0,
+            "error": 1,
+            "cache_hit": 0,
+            "error_message": (
+                f"Could not read video details for {discovered_file.original_path}: {detail}"
+            ),
+        }
 
     def cancel(self) -> None:
         """Cancel the current scan."""

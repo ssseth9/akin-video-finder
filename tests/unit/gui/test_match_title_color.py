@@ -122,9 +122,7 @@ class TestTheTitleWearsIt:
         styles = {}
         for box in win._pair_boxes:
             titles = [
-                label
-                for label in box.findChildren(QLabel)
-                if "% frame match" in label.text()
+                label for label in box.findChildren(QLabel) if "% frame match" in label.text()
             ]
             assert titles
             styles[titles[0].text()] = titles[0].styleSheet()

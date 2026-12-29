@@ -1,5 +1,7 @@
 """Windows path normalization and comparison utilities."""
 
+import contextlib
+import ntpath
 import re
 from pathlib import Path
 from typing import Final
@@ -17,8 +19,9 @@ def normalize_path_key(path: str | Path) -> str:
     - Removes trailing separators (except for drive roots)
     - Normalizes directory components (., ..)
     - Lowercases the path for case-insensitive comparison
-    - Handles UNC paths
+    - Handles UNC paths and extended-length prefixes
     - Does NOT require the path to exist
+    - Does NOT resolve links on the filesystem
 
     The original path casing is NOT modified; this returns a comparison key only.
 
@@ -42,43 +45,34 @@ def normalize_path_key(path: str | Path) -> str:
     if not path_str:
         return ""
 
-    # Normalize slashes to backslashes
+    # Normalize slashes to backslashes before lexical normalization
     normalized = path_str.replace("/", "\\")
 
-    # Normalize multiple consecutive backslashes to single backslash
-    # But preserve UNC path prefix (\\server\share)
-    if normalized.startswith("\\\\"):
-        # UNC path: preserve first two backslashes, normalize rest
-        parts = normalized.split("\\")
-        if len(parts) > 2:
-            # Keep first two empty strings from split, then join non-empty parts
-            server = parts[2] if len(parts) > 2 else ""
-            share = parts[3] if len(parts) > 3 else ""
-            rest = [p for p in parts[4:] if p]
-            if server and share:
-                normalized = f"\\\\{server}\\{share}"
-                if rest:
-                    normalized += "\\" + "\\".join(rest)
-            else:
-                # Malformed UNC, normalize conservatively
-                normalized = "\\".join(p for p in parts if p)
-    else:
-        # Regular path: normalize consecutive backslashes
-        while "\\\\" in normalized:
-            normalized = normalized.replace("\\\\", "\\")
+    # ntpath keeps the special extended-length prefixes, but handle them
+    # explicitly so the prefix is never normalised away.
+    prefix = ""
+    for candidate in ("\\\\?\\", "\\\\.\\"):
+        if normalized.startswith(candidate):
+            prefix = candidate
+            normalized = normalized[len(candidate) :]
+            break
 
-    # Remove trailing backslash (except for drive roots like "C:\")
-    if (
-        len(normalized) > 1
-        and normalized.endswith("\\")
-        and not (len(normalized) == 3 and normalized[1] == ":")
-    ):
-        normalized = normalized[:-1]
+    normalized = ntpath.normpath(normalized)
+    if normalized == "." and not prefix:
+        return ""
+    normalized = prefix + normalized
 
-    # Lowercase for case-insensitive comparison
-    normalized = normalized.lower()
+    # ntpath.normpath removes trailing separators except on roots.
+    # Lowercase for case-insensitive comparison.
+    return normalized.lower()
 
-    return normalized
+
+def lexical_path_key(path: str | Path) -> str:
+    """Return a normalized absolute key without resolving links."""
+    raw = str(path)
+    if not raw:
+        return ""
+    return normalize_path_key(ntpath.abspath(raw))
 
 
 def paths_equivalent(path1: str | Path, path2: str | Path) -> bool:
@@ -87,7 +81,7 @@ def paths_equivalent(path1: str | Path, path2: str | Path) -> bool:
     This compares normalized path keys, so it handles:
     - Case differences (D:\\Videos vs d:\videos)
     - Separator differences (/ vs \\)
-    - Redundant components
+    - Redundant components (., ..)
     - Trailing separators
 
     Args:
@@ -115,24 +109,46 @@ def get_path_key(path: str | Path) -> str:
 
 
 def protected_path_keys(paths: list[str] | tuple[str, ...]) -> tuple[str, ...]:
-    """Build normalized keys for protected folders."""
-    return tuple(normalize_path_key(Path(path).resolve(strict=False)) for path in paths)
+    """Build normalized keys for protected folders.
+
+    Both the lexical absolute path and the link-resolved path are kept. A
+    junction inside a protected folder points outside it; checking only the
+    resolved path would lose the protected prefix and let a delete through.
+    """
+    keys: list[str] = []
+    for path in paths:
+        lexical = lexical_path_key(path)
+        if lexical:
+            keys.append(lexical)
+        try:
+            resolved = normalize_path_key(Path(path).resolve(strict=False))
+        except OSError:
+            resolved = ""
+        if resolved and resolved not in keys:
+            keys.append(resolved)
+    return tuple(keys)
+
+
+def _is_at_or_below(key: str, root: str) -> bool:
+    if not root:
+        return False
+    if key == root:
+        return True
+    prefix = root if root.endswith(_PATH_SEPARATOR) else root + _PATH_SEPARATOR
+    return key.startswith(prefix)
 
 
 def is_protected(path: str | Path, keys: tuple[str, ...]) -> bool:
     """True when a path is a protected folder or sits below one.
 
     The comparison is a separator-bounded prefix, never a substring, so
-    ``C:\\Videos`` does not protect ``C:\\Videos2``.
+    ``C:\\Videos`` does not protect ``C:\\Videos2``. Both the lexical path
+    and the resolved path are checked; links must not hide protected ancestry.
     """
-    key = normalize_path_key(Path(path).resolve(strict=False))
-    for root in keys:
-        if key == root:
-            return True
-        prefix = root if root.endswith(_PATH_SEPARATOR) else root + _PATH_SEPARATOR
-        if key.startswith(prefix):
-            return True
-    return False
+    candidates = [lexical_path_key(path)]
+    with contextlib.suppress(OSError):
+        candidates.append(normalize_path_key(Path(path).resolve(strict=False)))
+    return any(_is_at_or_below(key, root) for key in candidates for root in keys)
 
 
 def is_drive_root(path: str | Path) -> bool:

@@ -309,11 +309,11 @@ def main() -> int:
     if args.labels_direct and args.labels_stage:
         parser.error("--labels-direct and --labels-stage are mutually exclusive")
 
-    manifest = json.loads((args.corpus / "manifest.json").read_text())
+    manifest = json.loads((args.corpus / "manifest.json").read_text(encoding="utf-8"))
     files = [f for f in manifest["files"] if (args.corpus / f["path"]).exists()]
     print(f"{len(files)} corpus files")
 
-    labels = json.loads(args.labels.read_text()) if args.labels else {"pairs": []}
+    labels = json.loads(args.labels.read_text(encoding="utf-8")) if args.labels else {"pairs": []}
 
     label_dirs: list[str] = []
     staged: dict[str, str] = {}

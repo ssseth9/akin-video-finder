@@ -11,6 +11,9 @@ reviewable.
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+
+from akin_video_finder.persistence.schema import initialize_database
 
 
 def backup_database(path: Path) -> Path:
@@ -35,10 +38,10 @@ def merge_databases(source: Path, target: Path) -> dict[str, int]:
     Returns:
         Row counts imported/skipped per table.
     """
-    src = sqlite3.connect(str(source))
-    src.row_factory = sqlite3.Row
-    dst = sqlite3.connect(str(target))
-    dst.row_factory = sqlite3.Row
+    # Bring both databases to the current schema before copying so an older
+    # source has the tables and columns this merge expects.
+    src = initialize_database(source)
+    dst = initialize_database(target)
     stats: dict[str, int] = {}
     try:
         dst.execute("PRAGMA foreign_keys = ON")
@@ -233,6 +236,14 @@ def merge_databases(source: Path, target: Path) -> dict[str, int]:
                 "algorithm_version, frame_count, timestamps, frames, hashes,"
                 " content_key, file_size, mtime_ns, computed_at"
             ),
+            "audio_fingerprints": (
+                "algorithm_version, window_count, bands, signature,"
+                " file_size, mtime_ns, computed_at"
+            ),
+            "head_bags": (
+                "algorithm_version, window_seconds, frame_count, hashes,"
+                " file_size, mtime_ns, computed_at"
+            ),
         }
         for table, cols in cache_cols.items():
             col_list = [c.strip() for c in cols.split(",")]
@@ -247,6 +258,59 @@ def merge_databases(source: Path, target: Path) -> dict[str, int]:
                 )
                 n += cur.rowcount
             stats[f"{table}_inserted"] = n
+
+        # --- pair-keyed caches: remap both file ids ------------------
+        pair_cache_cols: dict[str, str] = {
+            "offset_probe_verdicts": (
+                "file_a_id, file_b_id, algorithm_version, size_a, mtime_a,"
+                " size_b, mtime_b, probed_at, evidence"
+            ),
+            "pair_verdicts": (
+                "file_a_id, file_b_id, algorithm_version, config_fingerprint,"
+                " is_trim, classification, match_fraction,"
+                " mean_frame_distance, frames_compared, duration_difference,"
+                " evidence, size_a, mtime_a, size_b, mtime_b, computed_at"
+            ),
+        }
+        for table, cols in pair_cache_cols.items():
+            col_list = [c.strip() for c in cols.split(",")]
+            placeholders = ", ".join(["?"] * len(col_list))
+            n = 0
+            for r in src.execute(f"SELECT * FROM {table}"):
+                a = file_map.get(r["file_a_id"])
+                b = file_map.get(r["file_b_id"])
+                if a is None or b is None:
+                    continue
+                pair_values: list[Any] = []
+                for col in col_list:
+                    if col == "file_a_id":
+                        pair_values.append(a)
+                    elif col == "file_b_id":
+                        pair_values.append(b)
+                    else:
+                        pair_values.append(r[col])
+                n += dst.execute(
+                    f"INSERT OR IGNORE INTO {table} ({cols}) VALUES ({placeholders})",
+                    tuple(pair_values),
+                ).rowcount
+            stats[f"{table}_inserted"] = n
+
+        # --- removed-content memory (content-keyed, no remapping) -----
+        n = 0
+        for d in src.execute("SELECT * FROM deleted_content"):
+            n += dst.execute(
+                "INSERT OR IGNORE INTO deleted_content"
+                " (content_key, sha256, source_path, file_size, removed_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (
+                    d["content_key"],
+                    d["sha256"],
+                    d["source_path"],
+                    d["file_size"],
+                    d["removed_at"],
+                ),
+            ).rowcount
+        stats["deleted_content_inserted"] = n
 
         # --- pair comparisons (per imported scan) --------------------
         n = 0
@@ -344,8 +408,11 @@ def merge_databases(source: Path, target: Path) -> dict[str, int]:
         imported = 0
         for d in src.execute("SELECT * FROM dismissed_pairs"):
             imported += dst.execute(
-                "INSERT OR IGNORE INTO dismissed_pairs (key_a, key_b, created_at) VALUES (?, ?, ?)",
-                (d["key_a"], d["key_b"], d["created_at"]),
+                "INSERT INTO dismissed_pairs (key_a, key_b, created_at, reason)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(key_a, key_b) DO UPDATE SET"
+                " reason = COALESCE(dismissed_pairs.reason, excluded.reason)",
+                (d["key_a"], d["key_b"], d["created_at"], d["reason"]),
             ).rowcount
         stats["dismissed_pairs_imported"] = imported
         imported = 0

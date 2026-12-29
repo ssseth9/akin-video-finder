@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from akin_video_finder.core.path_utils import normalize_path_key
+
 
 @dataclass(frozen=True)
 class RootConfig:
@@ -273,15 +275,21 @@ class Config:
         # Overlapping roots walk the same file twice, create a second row for
         # the same path, and can pair a file with itself.
         root_keys = [
-            os.path.normcase(str(Path(root.path).resolve())) for root in self.roots
+            normalize_path_key(Path(root.path).resolve(strict=False)) for root in self.roots
         ]
+
+        def _overlaps(left: str, right: str) -> bool:
+            if not left or not right:
+                return False
+            if left == right:
+                return True
+            left_prefix = left if left.endswith("\\") else left + "\\"
+            right_prefix = right if right.endswith("\\") else right + "\\"
+            return left.startswith(right_prefix) or right.startswith(left_prefix)
+
         for index, left in enumerate(root_keys):
             for right in root_keys[index + 1 :]:
-                if (
-                    left == right
-                    or left.startswith(right + os.sep)
-                    or right.startswith(left + os.sep)
-                ):
+                if _overlaps(left, right):
                     raise ValueError("Configured roots must not overlap")
 
         if self.ffprobe.worker_count < 1:
@@ -304,6 +312,9 @@ class Config:
 
         if self.matching.frame_width < 4 or self.matching.frame_height < 4:
             raise ValueError("Matching frame size must be at least 4x4")
+
+        if self.matching.frame_width % 4 or self.matching.frame_height % 4:
+            raise ValueError("Matching frame size must be divisible by 4")
 
         if self.matching.min_frames < 2:
             raise ValueError("Matching min_frames must be at least 2")

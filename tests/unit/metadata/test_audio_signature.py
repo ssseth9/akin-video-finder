@@ -86,15 +86,21 @@ class TestSuccessfulDecode:
         assert error is None
         assert windows == 8
         assert sig is not None
-        assert len(sig) == 8 * bands
+        decoded = audio_mod.decode_audio_signature(sig, bands)
+        assert decoded is not None
+        starts, vectors, _ = decoded
+        assert len(starts) == 8
+        assert vectors.shape == (8, bands)
 
     def test_windows_are_loudness_normalized_bytes(self, fixed_pcm: None) -> None:
         sig, windows, _ = audio_mod.extract_audio_signature(
             Path("e:/vids/ok.mp4"), 300.0, windows=8, bands=8
         )
         assert sig is not None
-        values = np.frombuffer(sig, dtype=np.uint8)
-        assert values.max() == 255  # the strongest band is pinned to full
+        decoded = audio_mod.decode_audio_signature(sig, 8)
+        assert decoded is not None
+        _starts, vectors, _ = decoded
+        assert vectors.max() == 255  # the strongest band is pinned to full
 
 
 class TestDistance:
@@ -128,6 +134,37 @@ class TestDistance:
         )
 
         assert distance > 0.5
+
+
+class TestMissingWindowAlignment:
+    def test_a_missing_middle_window_does_not_shift_later_windows(self) -> None:
+        bands = 4
+        starts = [10.0, 20.0, 30.0]
+        full = [
+            np.array([0, 0, 0, 0], dtype=np.uint8),
+            np.array([100, 100, 100, 100], dtype=np.uint8),
+            np.array([200, 200, 200, 200], dtype=np.uint8),
+        ]
+        a = audio_mod.encode_audio_signature([10.0, 30.0], [full[0], full[2]], bands, 2.0)
+        b = audio_mod.encode_audio_signature(starts, full, bands, 2.0)
+
+        assert audio_mod.audio_distance(a, b, bands, 100.0, 100.0) == 0.0
+
+    def test_speed_mode_uses_the_duration_scale(self) -> None:
+        bands = 4
+        starts = [5.0, 10.0, 15.0, 20.0]
+        values = [
+            np.array([value, value, value, value], dtype=np.uint8) for value in (10, 60, 120, 200)
+        ]
+        a = audio_mod.encode_audio_signature(starts, values, bands, 2.0)
+        scaled_starts = [start * 2.0 for start in starts]
+        b = audio_mod.encode_audio_signature(scaled_starts, values, bands, 2.0)
+
+        assert (
+            audio_mod.audio_distance_shifted(a, b, bands, 30.0, 60.0, 0.0, 2.0, 4, time_scale=2.0)
+            == 0.0
+        )
+        assert audio_mod.audio_distance_shifted(a, b, bands, 30.0, 60.0, 0.0, 2.0, 4) > 0.1
 
 
 class TestWindowStarts:

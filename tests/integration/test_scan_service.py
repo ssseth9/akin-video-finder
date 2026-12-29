@@ -328,6 +328,10 @@ class TestScanServiceIntegration:
 
             assert result["error_files"] == 1
             assert result["present_files"] == 3
+            assert any(
+                "b.mkv" in message and "Could not read video details" in message
+                for message in result["errors"]
+            )
 
             roots = repo.get_all_roots()
             files = repo.get_files_for_root(roots[0]["id"])

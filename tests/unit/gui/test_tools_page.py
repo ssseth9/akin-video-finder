@@ -71,6 +71,7 @@ def test_the_tools_actions_are_inside_the_scroll_page(window):
 
 def test_the_actions_read_as_short_parallel_verbs(window):
     assert [button.text() for button in _buttons(window)] == [
+        "Manage…",
         "Export report…",
         "Review matches…",
         "Edit…",
@@ -95,8 +96,8 @@ def test_the_cards_form_two_rows_on_a_wide_page(window, qapp):
     grid = window._tools_grid
     assert grid.width() > 1200
     assert grid._cols == 3
-    rows = [grid.grid.getItemPosition(i)[0] for i in range(6)]
-    assert rows == [0, 0, 0, 1, 1, 1]
+    rows = [grid.grid.getItemPosition(i)[0] for i in range(7)]
+    assert rows == [0, 0, 0, 1, 1, 1, 2]
     # Equal columns, not a ragged edge
     assert len({card.width() for card in grid._cards}) == 1
 
@@ -118,3 +119,25 @@ def test_the_buttons_sit_at_the_bottom_of_their_cards(window):
         card = button.parentWidget()
         assert button.geometry().bottom() <= card.rect().bottom()
         assert card.rect().bottom() - button.geometry().bottom() <= 24
+
+
+def test_clear_memory_is_disabled_when_nothing_is_remembered(window, monkeypatch):
+    button = window._tools_removed_capture["button"]
+    assert button.isEnabled() is False
+
+    monkeypatch.setattr(window.repository, "get_deleted_content_count", lambda: 2)
+    window._update_tools_counts()
+
+    assert button.isEnabled() is True
+
+
+def test_appearance_card_does_not_repeat_the_same_list(window):
+    descriptions = [
+        label.text()
+        for label in window.settings_tab.findChildren(gui_app.QLabel)
+        if label.text()
+    ]
+    assert any("Interface scale applies on the next start." in text for text in descriptions)
+    assert not any(
+        text.count("Theme, contrast, and reduced motion") > 1 for text in descriptions
+    )

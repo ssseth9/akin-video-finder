@@ -45,6 +45,4 @@ def test_high_contrast_replaces_readable_surfaces(qapp):
     assert token("page") == "#ffffff"
     assert token("text") == "#000000"
 
-    gui_app._apply_appearance(
-        qapp, Config(roots=[RootConfig(path="C:/videos")])
-    )
+    gui_app._apply_appearance(qapp, Config(roots=[RootConfig(path="C:/videos")]))

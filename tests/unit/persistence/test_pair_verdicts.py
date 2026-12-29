@@ -51,9 +51,7 @@ def test_a_matching_verdict_is_returned(tmp_path: Path) -> None:
             200,
             2,
         )
-        verdict = repo.get_pair_verdict(
-            first, second, "algo-1", "config-1", False, 100, 1, 200, 2
-        )
+        verdict = repo.get_pair_verdict(first, second, "algo-1", "config-1", False, 100, 1, 200, 2)
         assert verdict is not None
         assert verdict["classification"] == "VERY_LIKELY"
 
@@ -78,12 +76,14 @@ def test_a_changed_file_drops_the_verdict(tmp_path: Path) -> None:
             200,
             2,
         )
-        assert repo.get_pair_verdict(
-            first, second, "algo-1", "config-1", False, 101, 1, 200, 2
-        ) is None
-        assert repo.get_pair_verdict(
-            first, second, "algo-1", "config-1", False, 100, 1, 200, 2
-        ) is None
+        assert (
+            repo.get_pair_verdict(first, second, "algo-1", "config-1", False, 101, 1, 200, 2)
+            is None
+        )
+        assert (
+            repo.get_pair_verdict(first, second, "algo-1", "config-1", False, 100, 1, 200, 2)
+            is None
+        )
 
 
 def test_a_changed_algorithm_or_settings_misses(tmp_path: Path) -> None:
@@ -106,9 +106,11 @@ def test_a_changed_algorithm_or_settings_misses(tmp_path: Path) -> None:
             200,
             2,
         )
-        assert repo.get_pair_verdict(
-            first, second, "algo-2", "config-1", False, 100, 1, 200, 2
-        ) is None
-        assert repo.get_pair_verdict(
-            first, second, "algo-1", "config-2", False, 100, 1, 200, 2
-        ) is None
+        assert (
+            repo.get_pair_verdict(first, second, "algo-2", "config-1", False, 100, 1, 200, 2)
+            is None
+        )
+        assert (
+            repo.get_pair_verdict(first, second, "algo-1", "config-2", False, 100, 1, 200, 2)
+            is None
+        )

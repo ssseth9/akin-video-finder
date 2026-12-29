@@ -108,6 +108,9 @@ class ExactMatchService:
         # Pairs are recomputed per scan; drop stale EXACT rows first so a
         # file that changed or went missing cannot keep an old pair.
         self.repository.delete_pair_comparisons(scan_id, CLASS_EXACT)
+        # Release the write lock before hashing: hashing is slow, and SQLite
+        # allows one writer, so an open transaction blocks the GUI meanwhile.
+        self.repository.commit()
 
         # Group present files by exact size, limited to roots that were
         # actually scanned this run — files under removed or unavailable
@@ -172,6 +175,9 @@ class ExactMatchService:
             if len(members) < 2:
                 continue
             for file_a, file_b in itertools.combinations(members, 2):
+                if cancellation_token and cancellation_token.is_cancelled():
+                    self.repository.commit()
+                    return result
                 key = tuple(sorted((file_a["normalized_path_key"], file_b["normalized_path_key"])))
                 if key in dismissed:
                     continue
@@ -190,6 +196,8 @@ class ExactMatchService:
                     evidence=json.dumps({"mode": "sha256", "sha256": True}),
                 )
                 result.pairs_found += 1
+                if result.pairs_found % 1000 == 0:
+                    self.repository.commit()
 
         self.repository.commit()
         return result
@@ -212,9 +220,7 @@ class ExactMatchService:
             return str(cached["sha256"])
 
         try:
-            digest = compute_file_sha256(
-                Path(file_row["original_path"]), cancellation_token
-            )
+            digest = compute_file_sha256(Path(file_row["original_path"]), cancellation_token)
         except OSError as e:
             error_msg = f"Hash failed for {file_row['original_path']}: {e}"
             logger.error(error_msg)

@@ -138,9 +138,7 @@ def test_a_long_file_list_scrolls_against_the_right_edge(window, monkeypatch) ->
     """
     win, _repo, _ids = window
     plan = SimpleNamespace(
-        removals=[
-            SimpleNamespace(path=f"C:/v{i}.mp4", size=1_000_000_000) for i in range(40)
-        ],
+        removals=[SimpleNamespace(path=f"C:/v{i}.mp4", size=1_000_000_000) for i in range(40)],
         total_bytes=40_000_000_000,
         skipped=[],
     )
@@ -213,3 +211,42 @@ def test_rebuilding_to_the_empty_state_removes_the_old_body(window, monkeypatch)
     assert "Delete 2 files…" not in buttons
     assert dialog.close_button.accessibleName() == "Close actions"
     assert not dialog.close_button.isHidden()
+
+
+def test_the_size_column_fits_the_widest_value(window, monkeypatch) -> None:
+    win, _repo, _ids = window
+    plan = SimpleNamespace(
+        removals=[SimpleNamespace(path="C:/v1.mp4", size=607 * 1024)],
+        total_bytes=607 * 1024,
+        skipped=[],
+    )
+    monkeypatch.setattr(gui_app.ActionService, "plan_removals", lambda self, scan_id: plan)
+    monkeypatch.setattr(gui_app.ActionService, "pending_quarantine", lambda self: [])
+    monkeypatch.setattr(gui_app.ActionService, "pending_actions", lambda self: [])
+    dialog = gui_app.ActionsDialog(win)
+    dialog.resize(1000, 600)
+    dialog.show()
+    QApplication.processEvents()
+    table = dialog.findChild(QTableWidget)
+    assert table is not None
+    text_width = table.fontMetrics().horizontalAdvance(gui_app._format_size(607 * 1024))
+    assert table.columnWidth(1) >= text_width + 20
+
+
+def test_history_row_shows_the_destination_path(window, monkeypatch) -> None:
+    win, _repo, _ids = window
+    plan = SimpleNamespace(removals=[], total_bytes=0, skipped=[])
+    history = [
+        {
+            "id": 1,
+            "status": "executed",
+            "source_path": "C:/videos/clip.mp4",
+            "quarantine_path": "C:/quarantine/clip.mp4",
+        }
+    ]
+    monkeypatch.setattr(gui_app.ActionService, "plan_removals", lambda self, scan_id: plan)
+    monkeypatch.setattr(gui_app.ActionService, "pending_quarantine", lambda self: [])
+    monkeypatch.setattr(gui_app.ActionService, "pending_actions", lambda self: history)
+    dialog = gui_app.ActionsDialog(win)
+    texts = [label.text() for label in dialog.findChildren(QLabel)]
+    assert any("C:/quarantine/clip.mp4" in text for text in texts)

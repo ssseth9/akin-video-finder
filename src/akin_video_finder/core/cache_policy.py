@@ -79,6 +79,16 @@ class CachePolicy:
         if cached_probe is None:
             return True
 
+        # A missing executable or a timeout says nothing lasting about the
+        # file. Re-probe these transient failures on every scan instead of
+        # trusting them until the file changes.
+        if cached_probe.get("status") == "failed" and cached_probe.get("error_category") in {
+            "executable_not_found",
+            "timeout",
+            "os_error",
+        }:
+            return True
+
         # Check algorithm version
         cached_algorithm_version = cached_probe.get("algorithm_version")
         if cached_algorithm_version != self.algorithm_version:

@@ -114,9 +114,7 @@ def _wait_idle(win, timeout: float = 20.0) -> None:
 
 
 class TestPreviewPhase:
-    def test_scan_finished_renders_the_whole_first_page_before_results(
-        self, window_many
-    ):
+    def test_scan_finished_renders_the_whole_first_page_before_results(self, window_many):
         win, _repo, _calls = window_many
         result_index = win.tabs.indexOf(win._result_container)
         win._on_scan_finished({"status": "completed"})
@@ -141,9 +139,7 @@ class TestPreviewPhase:
 
         # All six files are resolved by the gate, not one opening pair; the
         # stubbed renderer writes no cache file, so a card may ask again
-        assert {Path(path).name for path in calls} == {
-            f"v{i}.mp4" for i in range(6)
-        }
+        assert {Path(path).name for path in calls} == {f"v{i}.mp4" for i in range(6)}
 
     def test_the_gate_is_one_page_not_the_library(self, window_many, monkeypatch):
         win, _repo, _calls = window_many

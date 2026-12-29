@@ -1,10 +1,10 @@
-"""Two copies that rank equally get no keeper, and both cards say so.
+"""Two copies that rank equally get no recommendation, and both cards say so.
 
 The keeper key is a total order only when its elements differ. A pair whose
 key ties element for element — or whose bytes are equal — gives the app no
-basis to prefer one copy, so it labels both cards instead of naming a keeper:
-the first key in iteration order would turn an accident of the peer list into
-a recommendation.
+basis to prefer one copy, so it labels both cards instead of naming a removal
+candidate: the first key in iteration order would turn an accident of the
+peer list into a recommendation.
 """
 
 import os
@@ -23,7 +23,7 @@ from akin_video_finder.persistence.repository import DatabaseRepository  # noqa:
 
 IDENTICAL = "Identical"
 SAME_EVIDENCE = "Same evidence"
-KEEPER = "Recommended"
+RECOMMEND_REMOVE = "Recommended to remove"
 
 
 @pytest.fixture()
@@ -111,13 +111,13 @@ def test_exact_pair_labels_both_cards(make_window, qapp):
     cards = _cards(win, ids)
 
     # Identical bytes: neither card claims the recommendation
-    assert [c.is_keeper for c in cards] == [False, False]
+    assert [c.recommend_remove for c in cards] == [False, False]
     assert [c.tie_label for c in cards] == [IDENTICAL, IDENTICAL]
     for card in cards:
         texts = _label_texts(card)
         assert IDENTICAL in texts
-        # The keeper row must not appear on either side of a tie
-        assert not any(KEEPER in text for text in texts)
+        # The recommendation row must not appear on either side of a tie
+        assert not any(RECOMMEND_REMOVE in text for text in texts)
 
 
 def test_tied_evidence_does_not_claim_identical(make_window, qapp):
@@ -127,50 +127,53 @@ def test_tied_evidence_does_not_claim_identical(make_window, qapp):
     _pump(qapp, 0.2)
     cards = _cards(win, ids)
 
-    assert [c.is_keeper for c in cards] == [False, False]
+    assert [c.recommend_remove for c in cards] == [False, False]
     assert [c.tie_label for c in cards] == [SAME_EVIDENCE, SAME_EVIDENCE]
     for card in cards:
         texts = _label_texts(card)
         assert SAME_EVIDENCE in texts
         assert not any("Identical" in text for text in texts)
+        assert not any(RECOMMEND_REMOVE in text for text in texts)
 
 
-def test_unequal_pair_still_names_one_keeper(make_window, qapp):
-    # Regression guard: a pair the key can order keeps its badge, and only
-    # the keeper's card carries it
+def test_unequal_pair_recommends_the_removal_candidate(make_window, qapp):
+    # Regression guard: a pair the key can order marks only the non-keeper as
+    # the copy to remove
     win, ids = make_window("VERY_LIKELY", (1, 999))
     _pump(qapp, 0.2)
     cards = _cards(win, ids)
 
-    assert sorted(c.is_keeper for c in cards) == [False, True]
+    assert sorted(c.recommend_remove for c in cards) == [False, True]
     assert all(c.tie_label is None for c in cards)
-    keeper_texts = [t for card in cards if card.is_keeper for t in _label_texts(card)]
-    assert any(KEEPER in text for text in keeper_texts)
-    loser_texts = [t for card in cards if not card.is_keeper for t in _label_texts(card)]
-    assert not any(KEEPER in text for text in loser_texts)
+    candidate_texts = [t for card in cards if card.recommend_remove for t in _label_texts(card)]
+    assert any(RECOMMEND_REMOVE in text for text in candidate_texts)
+    keeper_texts = [t for card in cards if not card.recommend_remove for t in _label_texts(card)]
+    assert not any(RECOMMEND_REMOVE in text for text in keeper_texts)
 
 
-def test_a_legacy_keep_leaves_the_other_recommendation_intact(make_window, qapp):
-    """A keep is explicit: the peer is not marked and keeps its badge."""
+def test_a_legacy_keep_on_the_candidate_hides_its_recommendation(make_window, qapp):
+    """A keep on the removal candidate replaces advice with the decision."""
     win, ids = make_window("VERY_LIKELY", (1, 999))
     _pump(qapp, 0.2)
     cards = _cards(win, ids)
-    keeper = next(card for card in cards if card.is_keeper)
-    loser = next(card for card in cards if not card.is_keeper)
-    recommended = f"\u2605 {KEEPER}"
-    assert keeper.recommended_badge.text() == recommended
+    candidate = next(card for card in cards if card.recommend_remove)
+    keeper = next(card for card in cards if not card.recommend_remove)
+    recommended = f"\u2605 {RECOMMEND_REMOVE}"
+    assert candidate.recommendation_badge.text() == recommended
+    assert keeper.recommendation_badge.text() == ""
 
-    win.apply_decision(loser.file_row["id"], "keep")
-    assert win.decisions[loser.file_row["id"]] == "keep"
+    win.apply_decision(candidate.file_row["id"], "keep")
+    assert win.decisions[candidate.file_row["id"]] == "keep"
     assert not win.decisions.get(keeper.file_row["id"])
-    assert keeper.recommended_badge.text() == recommended
-    assert keeper.remove_badge.text() == ""
+    assert candidate.kept_badge.text() == "✓ Kept"
+    assert candidate.recommendation_badge.text() == ""
+    assert keeper.recommendation_badge.text() == ""
 
-    win.apply_decision(loser.file_row["id"], None)
-    assert not win.decisions.get(loser.file_row["id"])
+    win.apply_decision(candidate.file_row["id"], None)
+    assert not win.decisions.get(candidate.file_row["id"])
     assert not win.decisions.get(keeper.file_row["id"])
-    assert keeper.remove_badge.text() == ""
-    assert keeper.recommended_badge.text() == recommended
+    assert candidate.remove_badge.text() == ""
+    assert candidate.recommendation_badge.text() == recommended
 
 
 def test_compare_dialog_labels_both_sides(make_window, qapp):
@@ -183,7 +186,7 @@ def test_compare_dialog_labels_both_sides(make_window, qapp):
         _pump(qapp, 0.4)
         cards = dialog._dialog_cards
         assert len(cards) == 2
-        assert [c.is_keeper for c in cards] == [False, False]
+        assert [c.recommend_remove for c in cards] == [False, False]
         assert [c.tie_label for c in cards] == [IDENTICAL, IDENTICAL]
         for card in cards:
             assert IDENTICAL in _label_texts(card)

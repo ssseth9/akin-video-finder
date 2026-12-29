@@ -101,6 +101,60 @@ def pending_remove_ids(decisions: dict[int, str], present: set[int]) -> set[int]
     }
 
 
+def _move_no_overwrite(src: Path, dst: Path) -> None:
+    """Move a file without ever replacing an existing destination.
+
+    Same-volume moves use an atomic rename on Windows. Cross-volume moves
+    claim the destination exclusively with O_EXCL, copy the bytes, then
+    remove the source; a failed copy removes the partial destination.
+    """
+    import errno
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        raise FileExistsError(errno.EEXIST, "destination exists", str(dst))
+    if os.name == "nt":
+        try:
+            os.rename(src, dst)
+            return
+        except FileExistsError:
+            raise
+        except OSError as error:
+            same_device = getattr(error, "winerror", None) == 17 or error.errno == errno.EXDEV
+            if not same_device:
+                raise
+    else:
+        try:
+            os.link(src, dst)
+        except FileExistsError:
+            raise
+        except OSError as error:
+            if error.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.ENOTSUP):
+                raise
+        else:
+            try:
+                os.unlink(src)
+            except OSError:
+                dst.unlink(missing_ok=True)
+                raise
+            return
+    fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        with os.fdopen(fd, "wb") as out_handle, src.open("rb") as in_handle:
+            shutil.copyfileobj(in_handle, out_handle)
+            out_handle.flush()
+            os.fsync(out_handle.fileno())
+        try:
+            shutil.copystat(src, dst)
+            os.unlink(src)
+        except OSError:
+            dst.unlink(missing_ok=True)
+            raise
+    except OSError:
+        dst.unlink(missing_ok=True)
+        raise
+
+
 class ActionService:
     """Plans and executes quarantine moves from review decisions."""
 
@@ -187,7 +241,12 @@ class ActionService:
                     SkippedRemoval(entry.file_id, str(entry.path), "file changed since plan")
                 )
                 continue
-            dest = self._dedupe_destination(entry.quarantine_path)
+            try:
+                dest = self._dedupe_destination(entry.quarantine_path)
+            except OSError as e:
+                logger.warning(f"Quarantine destination unavailable for {entry.path}: {e}")
+                failed += 1
+                continue
             # Intent first: if the post-op commit fails, a 'pending' row
             # still proves the action was attempted — the alternative is
             # a moved file with no durable record at all
@@ -201,8 +260,7 @@ class ActionService:
             )
             self.repository.commit()
             try:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                os.rename(entry.path, dest)
+                _move_no_overwrite(entry.path, dest)
             except OSError as e:
                 logger.warning(f"Quarantine failed for {entry.path}: {e}")
                 self.repository.update_action_status(action_id, "failed", str(e))
@@ -237,7 +295,12 @@ class ActionService:
                     SkippedRemoval(entry.file_id, str(entry.path), "file changed since plan")
                 )
                 continue
-            dest = self._dedupe_destination(dest_dir / entry.path.name)
+            try:
+                dest = self._dedupe_destination(dest_dir / entry.path.name)
+            except OSError as e:
+                logger.warning(f"Move destination unavailable for {entry.path}: {e}")
+                failed += 1
+                continue
             action_id = self.repository.record_action(
                 entry.file_id,
                 scan_id,
@@ -248,8 +311,7 @@ class ActionService:
             )
             self.repository.commit()
             try:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(entry.path), str(dest))
+                _move_no_overwrite(entry.path, dest)
             except OSError as e:
                 logger.warning(f"Move failed for {entry.path}: {e}")
                 self.repository.update_action_status(action_id, "failed", str(e))
@@ -287,7 +349,12 @@ class ActionService:
                     SkippedRemoval(entry.file_id, str(entry.path), "file changed since plan")
                 )
                 continue
-            dest = self._dedupe_destination(entry.quarantine_path)
+            try:
+                dest = self._dedupe_destination(entry.quarantine_path)
+            except OSError as e:
+                logger.warning(f"Delete destination unavailable for {entry.path}: {e}")
+                failed += 1
+                continue
             action_id = self.repository.record_action(
                 entry.file_id,
                 scan_id,
@@ -302,8 +369,7 @@ class ActionService:
                     self.repository.update_action_status(action_id, "deleted", "recycle")
                     trashed += 1
                 else:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    os.rename(entry.path, dest)
+                    _move_no_overwrite(entry.path, dest)
                     self.repository.update_action_status(action_id, "executed", "quarantine")
                     quarantined += 1
             except OSError as e:
@@ -345,7 +411,7 @@ class ActionService:
         return [
             a
             for a in self.repository.get_actions(scan_id)
-            if a["status"] in {"executed", "pending"}
+            if a["status"] in {"executed", "pending", "failed"}
             and a["quarantine_path"]
             and Path(a["quarantine_path"]).exists()
         ]
@@ -380,7 +446,7 @@ class ActionService:
         return self._restore(action) if action else False
 
     def _restore(self, action: dict) -> bool:
-        if action["status"] not in {"executed", "pending"}:
+        if action["status"] not in {"executed", "pending", "failed"}:
             return False
         src = Path(action["quarantine_path"])
         dst = Path(action["source_path"])
@@ -400,18 +466,20 @@ class ActionService:
             logger.warning("Restore failed for action %s: %s", action["id"], e)
             return False
         self.repository.update_action_status(action["id"], "restored")
-        # Back at the scanned path — return it to review
+        # Back at the scanned path — return it to review and forget any
+        # removed-content memory so the restored file can match again
         self.repository.mark_file_present(action["file_id"], action["scan_id"])
+        self.repository.forget_deleted_content(action["file_id"])
         self.repository.commit()
         return True
 
     @staticmethod
     def _dedupe_destination(dest: Path) -> Path:
-        """Avoid overwriting an existing quarantine file."""
+        """Return a free destination name, or fail closed after the search."""
         if not dest.exists():
             return dest
         for i in range(1, 1000):
             candidate = dest.with_name(f"{dest.stem}__{i}{dest.suffix}")
             if not candidate.exists():
                 return candidate
-        return dest
+        raise FileExistsError(f"no free destination name for {dest}")

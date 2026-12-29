@@ -61,7 +61,10 @@ class TestNormalizePathKey:
     def test_dotdot_components(self) -> None:
         """Test parent directory components are normalized."""
         result = normalize_path_key("D:\\Videos\\Subdir\\..\\File.mp4")
-        assert "file.mp4" in result.lower()
+        assert result == "d:\\videos\\file.mp4"
+
+    def test_extended_length_prefix_is_preserved(self) -> None:
+        assert normalize_path_key("\\\\?\\C:\\Videos\\..\\File.mp4") == "\\\\?\\c:\\file.mp4"
 
     def test_empty_path(self) -> None:
         """Test empty path returns empty string."""
@@ -216,3 +219,40 @@ class TestProtectedPaths:
 
     def test_no_keys_protects_nothing(self, tmp_path: Path) -> None:
         assert not is_protected(tmp_path / "a.mp4", ())
+
+    def test_junction_inside_protected_folder_stays_protected(self, tmp_path: Path) -> None:
+        import os
+        import subprocess
+
+        if os.name != "nt":
+            return
+        protected = tmp_path / "Videos"
+        outside = tmp_path / "Outside"
+        protected.mkdir()
+        outside.mkdir()
+        junction = protected / "link"
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+            check=True,
+            capture_output=True,
+        )
+        keys = protected_path_keys([str(protected)])
+        assert is_protected(junction / "a.mp4", keys)
+
+    def test_protected_folder_that_is_itself_a_link_covers_target(self, tmp_path: Path) -> None:
+        import os
+        import subprocess
+
+        if os.name != "nt":
+            return
+        target = tmp_path / "Target"
+        target.mkdir()
+        link = tmp_path / "Link"
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            check=True,
+            capture_output=True,
+        )
+        keys = protected_path_keys([str(link)])
+        assert is_protected(link / "a.mp4", keys)
+        assert is_protected(target / "a.mp4", keys)

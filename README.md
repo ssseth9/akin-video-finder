@@ -27,8 +27,8 @@ Akin Video Finder compares content, not just filenames. It detects exact copies 
 
 - **Exact + perceptual matching** - Identical videos and re-encoded / resized / slightly trimmed versions
 - **Side-by-side review** - Frame grids, resolution, frame rate, bitrate, codec, duration, and size for every pair
-- **Smart recommendations** - Marks the better-quality or longer copy as ★ Recommended and explains why
-- **Fast keyboard-driven review** - Full-window compare mode with arrow keys, `1`/`2` to hide as kept duplicates or a false positive, `F`/`R` to mark the left/right copy, `M` for Marked files, `C` to undo the last action, `Esc` to close
+- **Smart recommendations** - Marks the copy to remove as ★ Recommended to remove and explains why
+- **Fast keyboard-driven review** - Full-window compare mode with arrow keys, `1`/`2` to hide as kept duplicates or a false positive, `F`/`G` to toggle the removal mark on the left/right copy, `M` for Marked files, `C` to undo the last action, `Esc` to close
 - **Persistent hides** - Hidden matches stay hidden in later scans, including copies under other paths. Keep duplicates and false positives are recorded separately. Keep/remove choices stay saved until you run a new scan
 - **Safe by design** - Scan and review never touch your videos. Moves/deletes only happen after explicit confirmation. Deletes go to Recycle Bin (or a same-drive quarantine folder when needed)
 - **Fully offline** - No account, no telemetry, runs entirely on your machine
@@ -43,6 +43,10 @@ winget install --id Gyan.FFmpeg -e
 ```
 
 The app looks for them on `PATH`, or you can set paths in `config.toml`.
+The GUI also checks on start and before a scan. When a tool is missing, it
+shows a repair notice on the Scan page with Install FFmpeg, Locate FFmpeg…,
+and Download page buttons. The Install button runs the winget command after
+you click it. The app can also find tools that are installed outside `PATH`.
 
 - Python 3.12+ only if you run from source
 
@@ -99,7 +103,7 @@ Every match is shown as a pair (exact and similar together). Labels are **Exact 
 - **Mark for removal** (click again to clear)
 - **Keep duplicates** / **False positive** - hide the pair from this and every future scan, with the reason recorded
 - **Hide all matching…** in the **⋯** menu hides every pair the current filters show
-- **Compare pairs** - full-window view with keyboard shortcuts (`1` keep duplicates, `2` false positive, `F`/`R` mark the left/right copy, `C` undo last, `M` marked files, arrows, `Esc`)
+- **Compare pairs** - full-window view with keyboard shortcuts (`1` keep duplicates, `2` false positive, `F`/`G` toggle the left/right removal mark, `C` undo last, `M` marked files, arrows, `Esc`)
 - Recoverable space estimate and **Marked files** button in the toolbar
 
 ## Removing videos
@@ -177,7 +181,7 @@ Close the app before hand-editing `config.toml`.
 
 ## Troubleshooting
 
-- **FFmpeg missing** → install with the winget command above and restart (or run `akin-video-finder doctor`)
+- **FFmpeg missing** → use the Install FFmpeg or Locate FFmpeg… button on the Scan page or Tools page. You can also install with the winget command above and click Recheck (or run `akin-video-finder doctor`). After a repair, run a scan to fill missing video details
 - **Unreadable video** → check **Scan log**; exclude persistently failing videos
 - **SmartScreen warning** → confirm the download came from this repo’s Releases, then **More info → Run anyway**
 - **Scan appears stuck** → large videos take time; open **Scan log** and use **Stop** if needed. `Ctrl+C` does not stop the scan in the app

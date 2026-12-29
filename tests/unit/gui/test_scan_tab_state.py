@@ -376,6 +376,10 @@ class TestEmptyReviewControls:
         win = make_window(_config(tmp_path))
         assert not win._sort_combo.isEnabled()
         assert not win._hide_decided_box.isEnabled()
+        assert not win._min_match_spin.isEnabled()
+        assert not win._max_match_spin.isEnabled()
+        assert not win._path_filter.isEnabled()
+        assert not win._compact_box.isEnabled()
         assert not win._compare_button.isEnabled()
         assert not win._dismiss_all_action.isEnabled()
         assert not win._quarantine_button.isEnabled()
@@ -384,6 +388,10 @@ class TestEmptyReviewControls:
         win = make_window(_config(tmp_path), with_pair=True)
         assert win._sort_combo.isEnabled()
         assert win._hide_decided_box.isEnabled()
+        assert win._min_match_spin.isEnabled()
+        assert win._max_match_spin.isEnabled()
+        assert win._path_filter.isEnabled()
+        assert win._compact_box.isEnabled()
         assert win._compare_button.isEnabled()
         assert win._dismiss_all_action.isEnabled()
         # Nothing is marked for removal yet
@@ -401,6 +409,10 @@ class TestEmptyReviewControls:
         win._hide_decided_box.setChecked(True)
         assert win._sort_combo.isEnabled()
         assert win._hide_decided_box.isEnabled()
+        assert win._min_match_spin.isEnabled()
+        assert win._max_match_spin.isEnabled()
+        assert win._path_filter.isEnabled()
+        assert win._compact_box.isEnabled()
         assert not win._compare_button.isEnabled()
         assert not win._dismiss_all_action.isEnabled()
 
@@ -523,6 +535,31 @@ class TestNarrowReviewLayout:
         assert grid._cols == 1
         assert win.minimumSizeHint().width() <= 786
 
+    def test_the_cards_restack_when_the_window_shrinks_after_show(
+        self, make_window, qapp, tmp_path
+    ):
+        win = make_window(_config(tmp_path), with_pair=True)
+        win.tabs.setCurrentWidget(win._result_container)
+        win.resize(1536, 800)
+        win.show()
+        qapp.processEvents()
+        grid = win._pair_boxes[0].findChild(gui_app.CardGrid)
+        assert grid is not None
+        assert grid._cols == 2
+        win.resize(786, 700)
+        qapp.processEvents()
+        qapp.processEvents()
+        assert grid._cols == 1
+        scroll = win._result_scroll
+        assert grid.width() <= scroll.viewport().width()
+        details = next(
+            button
+            for button in win._pair_boxes[0].findChildren(QPushButton)
+            if button.text() == "Details"
+        )
+        origin = details.mapTo(win, QPoint(0, 0))
+        assert origin.x() + details.width() <= win.width()
+
     def test_the_review_bars_sit_on_one_row_when_the_window_fits_them(
         self, make_window, qapp, tmp_path
     ):
@@ -556,8 +593,7 @@ class TestNarrowReviewLayout:
             centers = {
                 layout.itemAt(i).widget().y() + layout.itemAt(i).widget().height() // 2
                 for i in range(layout.count())
-                if layout.itemAt(i) is not None
-                and layout.itemAt(i).widget() is not None
+                if layout.itemAt(i) is not None and layout.itemAt(i).widget() is not None
             }
             assert max(centers) - min(centers) <= 1
         grid = win._pair_boxes[0].findChild(gui_app.CardGrid)
@@ -611,7 +647,42 @@ class TestEmptyStates:
 
         win._rebuild_review_tabs()
 
-        assert any("hidden by the current filters" in text for text in _result_texts(win))
+        texts = _result_texts(win)
+        assert any("Hide reviewed hides all 1 pair" in text for text in texts)
+        buttons = {b.text(): b for b in win._result_container.findChildren(QPushButton)}
+        assert "Show reviewed pairs" in buttons
+        buttons["Show reviewed pairs"].click()
+        assert not win._hide_decided_box.isChecked()
+
+    def test_path_filter_empty_state_clears_all_filters(self, make_window, tmp_path):
+        win = make_window(_config(tmp_path), with_pair=True)
+        win._path_filter.setText("zzzz-no-match")
+        win._result_filter_timer.stop()
+        win._refresh_result_pairs()
+
+        texts = _result_texts(win)
+        assert any("No pairs match the current filters" in text for text in texts)
+        buttons = {b.text(): b for b in win._result_container.findChildren(QPushButton)}
+        assert "Clear filters" in buttons
+        assert "Show reviewed pairs" not in buttons
+        buttons["Clear filters"].click()
+
+        assert win._path_filter.text() == ""
+        assert win._min_match_spin.value() == 0
+        assert win._max_match_spin.value() == 100
+        assert win._hide_decided_box.isChecked() is False
+        assert len(win._pair_boxes) == 1
+
+    def test_add_pattern_dialog_uses_the_exclude_wording(self, make_window, tmp_path, monkeypatch):
+        win = make_window(_config(tmp_path))
+        calls = []
+        monkeypatch.setattr(
+            gui_app.QInputDialog,
+            "getText",
+            staticmethod(lambda *args, **kwargs: calls.append(args) or ("", False)),
+        )
+        win._add_pattern_row()
+        assert calls[0][1] == "Exclude pattern"
 
     def test_a_finished_scan_without_duplicates_says_so(self, make_window, tmp_path):
         """It used to say "run a scan" at a scan that had just finished."""
@@ -656,9 +727,7 @@ class TestEmptyStates:
         pair = win.all_pairs[0]
         key_a = win.files[pair["file_a_id"]]["normalized_path_key"]
         key_b = win.files[pair["file_b_id"]]["normalized_path_key"]
-        win.repository.dismiss_pair(
-            key_a, key_b, reason=DISMISS_REASON_FALSE_POSITIVE
-        )
+        win.repository.dismiss_pair(key_a, key_b, reason=DISMISS_REASON_FALSE_POSITIVE)
         win.repository.commit()
 
         win.reload_data()

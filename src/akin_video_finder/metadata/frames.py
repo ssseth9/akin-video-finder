@@ -363,9 +363,7 @@ def _crop_boxes_agree(boxes: list[tuple[int, int, int, int]]) -> bool:
     )
 
 
-def _crop_covers_frame(
-    box: tuple[int, int, int, int], frame_width: int, frame_height: int
-) -> bool:
+def _crop_covers_frame(box: tuple[int, int, int, int], frame_width: int, frame_height: int) -> bool:
     """True when the reported crop is the whole frame, i.e. no bars."""
     w, h, x, y = box
     return (
@@ -374,6 +372,61 @@ def _crop_covers_frame(
         and x <= _CROP_TOLERANCE_PIXELS
         and y <= _CROP_TOLERANCE_PIXELS
     )
+
+
+def detect_crop_with_status(
+    file_path: Path,
+    duration_seconds: float,
+    ffmpeg_path: str = "ffmpeg",
+    timeout_seconds: int = 30,
+    frame_width: int | None = None,
+    frame_height: int | None = None,
+    cancellation_token: CancellationToken | None = None,
+) -> tuple[str | None, bool]:
+    """Detect letterbox/pillarbox bars and report whether probing failed.
+
+    Returns ``(crop_token, failed)``. ``failed`` is True when a probe
+    timed out or errored, so callers can retry instead of caching a
+    transient failure as "no bars". Inconclusive or disagreeing probes
+    return ``(None, False)``.
+    """
+    if duration_seconds <= 0 or not frame_width or not frame_height:
+        return None, False
+
+    center = _probe_crop_box(
+        file_path,
+        _crop_start(_CROP_PROBE_FRACTION, duration_seconds),
+        ffmpeg_path=ffmpeg_path,
+        timeout_seconds=timeout_seconds,
+        cancellation_token=cancellation_token,
+    )
+    if center is None:
+        return None, True
+    if _crop_covers_frame(center, frame_width, frame_height):
+        return None, False
+    if duration_seconds < _CROP_SHORT_VIDEO_SECONDS:
+        w, h, x, y = center
+        return f"crop={w}:{h}:{x}:{y}", False
+
+    side_boxes = [
+        _probe_crop_box(
+            file_path,
+            _crop_start(fraction, duration_seconds),
+            ffmpeg_path=ffmpeg_path,
+            timeout_seconds=timeout_seconds,
+            cancellation_token=cancellation_token,
+        )
+        for fraction in _CROP_CONFIRM_FRACTIONS
+    ]
+    if any(box is None for box in side_boxes):
+        logger.debug("Crop inconclusive for %s: center=%s sides=%s", file_path, center, side_boxes)
+        return None, True
+    boxes = [center, *[box for box in side_boxes if box is not None]]
+    if not _crop_boxes_agree(boxes):
+        logger.debug("Crop probes disagree for %s: %s", file_path, boxes)
+        return None, False
+    w, h, x, y = center
+    return f"crop={w}:{h}:{x}:{y}", False
 
 
 def detect_crop(
@@ -392,56 +445,17 @@ def detect_crop(
     bars pays only that one. If bars are found, the 20% and 80% probes have
     to agree with the middle box (same size, origin within two pixels) or
     no crop is returned. The review still renders the original frames.
-
-    Args:
-        file_path: Video file path.
-        duration_seconds: Video duration (for choosing probe offsets).
-        ffmpeg_path: FFmpeg executable path.
-        timeout_seconds: Per-probe subprocess timeout.
-        frame_width: Display width, used to tell a full-frame crop from bars.
-        frame_height: Display height, used to tell a full-frame crop from bars.
-
-    Returns:
-        A "crop=W:H:X:Y" filter token, or None when the probes are
-        inconclusive, no bars were detected, or detection failed.
     """
-    if duration_seconds <= 0 or not frame_width or not frame_height:
-        return None
-
-    center = _probe_crop_box(
+    token, _failed = detect_crop_with_status(
         file_path,
-        _crop_start(_CROP_PROBE_FRACTION, duration_seconds),
+        duration_seconds,
         ffmpeg_path=ffmpeg_path,
         timeout_seconds=timeout_seconds,
+        frame_width=frame_width,
+        frame_height=frame_height,
         cancellation_token=cancellation_token,
     )
-    if center is None or _crop_covers_frame(center, frame_width, frame_height):
-        return None
-    if duration_seconds < _CROP_SHORT_VIDEO_SECONDS:
-        w, h, x, y = center
-        return f"crop={w}:{h}:{x}:{y}"
-
-    side_boxes = [
-        _probe_crop_box(
-            file_path,
-            _crop_start(fraction, duration_seconds),
-            ffmpeg_path=ffmpeg_path,
-            timeout_seconds=timeout_seconds,
-            cancellation_token=cancellation_token,
-        )
-        for fraction in _CROP_CONFIRM_FRACTIONS
-    ]
-    if any(box is None for box in side_boxes):
-        logger.debug(
-            "Crop inconclusive for %s: center=%s sides=%s", file_path, center, side_boxes
-        )
-        return None
-    boxes = [center, *[box for box in side_boxes if box is not None]]
-    if not _crop_boxes_agree(boxes):
-        logger.debug("Crop probes disagree for %s: %s", file_path, boxes)
-        return None
-    w, h, x, y = center
-    return f"crop={w}:{h}:{x}:{y}"
+    return token
 
 
 def extract_frame_png(

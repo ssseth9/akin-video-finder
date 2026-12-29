@@ -12,6 +12,7 @@ from akin_video_finder.configuration.loader import (
     generate_example_config,
     load_config,
     save_config,
+    save_tool_paths,
 )
 from akin_video_finder.configuration.models import ConfigValidationError
 
@@ -329,8 +330,7 @@ def test_min_duration_ratio_is_validated(tmp_path: Path) -> None:
 def test_target_frame_interval_must_be_positive(tmp_path: Path) -> None:
     config_file = tmp_path / "config.toml"
     config_file.write_text(
-        '[[roots]]\npath = "D:/Videos"\n\n'
-        "[matching]\ntarget_frame_interval_seconds = 0\n"
+        '[[roots]]\npath = "D:/Videos"\n\n[matching]\ntarget_frame_interval_seconds = 0\n'
     )
 
     with pytest.raises(
@@ -341,9 +341,7 @@ def test_target_frame_interval_must_be_positive(tmp_path: Path) -> None:
 
 def test_overlapping_roots_are_rejected(tmp_path: Path) -> None:
     config_file = tmp_path / "config.toml"
-    config_file.write_text(
-        '[[roots]]\npath = "D:/Videos"\n\n[[roots]]\npath = "D:/Videos/Sub"\n'
-    )
+    config_file.write_text('[[roots]]\npath = "D:/Videos"\n\n[[roots]]\npath = "D:/Videos/Sub"\n')
 
     with pytest.raises(ConfigValidationError, match="Configured roots must not overlap"):
         load_config(config_file)
@@ -351,9 +349,7 @@ def test_overlapping_roots_are_rejected(tmp_path: Path) -> None:
 
 def test_unknown_keys_are_reported(tmp_path: Path, caplog) -> None:
     config_file = tmp_path / "config.toml"
-    config_file.write_text(
-        '[[roots]]\npath = "D:/Videos"\n\n[ffprobe]\ntimeout_secondz = 30\n'
-    )
+    config_file.write_text('[[roots]]\npath = "D:/Videos"\n\n[ffprobe]\ntimeout_secondz = 30\n')
 
     with caplog.at_level(logging.WARNING):
         load_config(config_file)
@@ -558,3 +554,77 @@ def test_generate_example_config() -> None:
     assert "[ffprobe]" in example
     assert "[database]" in example
     assert "[reporting]" in example
+
+
+def test_save_tool_paths_updates_only_tool_keys_and_keeps_comments(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        r"""
+# top comment
+[[roots]]
+path = "D:/Videos"
+
+[matching]
+min_duration_ratio = 0.8
+# keep this note
+ffmpeg_path = "ffmpeg"
+""",
+        encoding="utf-8",
+    )
+
+    save_tool_paths(
+        config_file,
+        ffmpeg_path=r"C:\Tools\FFmpeg\ffmpeg.exe",
+        ffprobe_path=r"C:\Tools\FFmpeg\ffprobe.exe",
+    )
+
+    text = config_file.read_text(encoding="utf-8")
+    assert "# top comment" in text
+    assert "# keep this note" in text
+    loaded = load_config(config_file)
+    assert loaded.matching.ffmpeg_path == r"C:\Tools\FFmpeg\ffmpeg.exe"
+    assert loaded.ffprobe.executable_path == r"C:\Tools\FFmpeg\ffprobe.exe"
+    assert loaded.matching.min_duration_ratio == 0.8
+
+
+def test_save_tool_paths_creates_missing_tables_and_handles_unc(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.toml"
+    config_file.write_text('[[roots]]\npath = "D:/Videos"\n', encoding="utf-8")
+    ffmpeg = r"\\DESKTOP-MAIN\movie\bin\ffmpeg.exe"
+    ffprobe = r"\\DESKTOP-MAIN\movie\bin\ffprobe.exe"
+
+    save_tool_paths(config_file, ffmpeg_path=ffmpeg, ffprobe_path=ffprobe)
+
+    loaded = load_config(config_file)
+    assert loaded.matching.ffmpeg_path == ffmpeg
+    assert loaded.ffprobe.executable_path == ffprobe
+
+
+def test_save_tool_paths_never_writes_bundled_temp_paths(tmp_path: Path, monkeypatch) -> None:
+    bundle = tmp_path / "bundle"
+    monkeypatch.setattr("sys._MEIPASS", str(bundle), raising=False)
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        r"""
+[[roots]]
+path = "D:/Videos"
+
+[matching]
+ffmpeg_path = "C:/old/ffmpeg.exe"
+
+[ffprobe]
+executable_path = "ffprobe"
+""",
+        encoding="utf-8",
+    )
+    outside = tmp_path / "tools" / "ffprobe.exe"
+
+    save_tool_paths(
+        config_file,
+        ffmpeg_path=str(bundle / "bin" / "ffmpeg.exe"),
+        ffprobe_path=str(outside),
+    )
+
+    loaded = load_config(config_file)
+    assert loaded.matching.ffmpeg_path == "C:/old/ffmpeg.exe"
+    assert loaded.ffprobe.executable_path == str(outside)

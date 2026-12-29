@@ -1,6 +1,7 @@
 """Main CLI entry point for Akin Video Finder."""
 
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -15,6 +16,11 @@ from akin_video_finder.configuration.loader import (
     load_config,
 )
 from akin_video_finder.core.models import FilePresence, ProgressEvent, ScanStatus
+from akin_video_finder.infrastructure.video_tools import (
+    check_video_tools,
+    display_name,
+    tool_version,
+)
 from akin_video_finder.persistence.repository import DatabaseRepository
 
 app = typer.Typer(
@@ -104,34 +110,59 @@ def doctor(
         _err(f"[ERROR] {e}")
         raise typer.Exit(code=1) from None
 
-    # Check FFprobe
-    import shutil
+    # Check FFprobe and FFmpeg
+    health = check_video_tools(config)
+    has_error = False
+    for status in (health.ffprobe, health.ffmpeg):
+        required = status.kind == "ffprobe" or config.matching.enabled
+        name = display_name(status.kind)
+        if not status.found:
+            prefix = "[ERROR]" if required else "[WARN]"
+            if required:
+                has_error = True
+            typer.echo(f"{prefix} {name} not found: {status.configured}", err=required)
+            if required:
+                _err("  Install with: winget install --id Gyan.FFmpeg -e")
+                _err("  Or set ffprobe.executable_path and matching.ffmpeg_path in the config.")
+            continue
+        version = tool_version(status.resolved or "", status.kind)
+        if version is None:
+            prefix = "[ERROR]" if required else "[WARN]"
+            if required:
+                has_error = True
+            typer.echo(f"{prefix} {name} did not run correctly: {status.resolved}", err=required)
+        else:
+            typer.echo(f"[OK] {name} found: {status.resolved} ({version})")
 
-    ffprobe_path = config.ffprobe.executable_path
-    if shutil.which(ffprobe_path):
-        typer.echo(f"[OK] FFprobe found: {ffprobe_path}")
-    else:
-        _err(f"[ERROR] FFprobe not found: {ffprobe_path}")
-        _err("  Install with: winget install --id Gyan.FFmpeg -e")
-    # Check FFmpeg (optional for this milestone)
-    ffmpeg_path = "ffmpeg"
-    if shutil.which(ffmpeg_path):
-        typer.echo(f"[OK] FFmpeg found: {ffmpeg_path} (optional)")
-    else:
-        typer.echo(f"[WARN] FFmpeg not found: {ffmpeg_path} (optional for this milestone)")
+    def _probe_writable(directory: Path) -> bool:
+        import tempfile as _tempfile
+
+        temp_path: str | None = None
+        try:
+            with _tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix=".akin-write-test-",
+                dir=directory,
+                delete=False,
+            ) as handle:
+                temp_path = handle.name
+                handle.write(b"ok")
+        except OSError:
+            return False
+        finally:
+            if temp_path is not None:
+                Path(temp_path).unlink(missing_ok=True)
+        return True
 
     # Check database parent directory
     db_path = Path(config.database.path)
     db_parent = db_path.parent
     if db_parent.exists():
         typer.echo(f"[OK] Database parent directory exists: {db_parent}")
-        # Check write access
-        test_file = db_parent / ".write_test"
-        try:
-            test_file.touch()
-            test_file.unlink()
+        if _probe_writable(db_parent):
             typer.echo("[OK] Database parent directory is writable")
-        except OSError:
+        else:
+            has_error = True
             _err(f"[ERROR] Database parent directory is not writable: {db_parent}")
     else:
         typer.echo(f"[WARN] Database parent directory does not exist: {db_parent}")
@@ -141,12 +172,10 @@ def doctor(
     report_dir = Path(config.reporting.output_directory)
     if report_dir.exists():
         typer.echo(f"[OK] Report directory exists: {report_dir}")
-        test_file = report_dir / ".write_test"
-        try:
-            test_file.touch()
-            test_file.unlink()
+        if _probe_writable(report_dir):
             typer.echo("[OK] Report directory is writable")
-        except OSError:
+        else:
+            has_error = True
             _err(f"[ERROR] Report directory is not writable: {report_dir}")
     else:
         typer.echo(f"[WARN] Report directory does not exist: {report_dir}")
@@ -161,12 +190,16 @@ def doctor(
             if root_path.is_dir():
                 typer.echo(f"  {i}. [OK] {root.path} (available)")
             else:
+                has_error = True
                 _err(f"  {i}. [ERROR] {root.path} (not a directory)")
         else:
-            typer.echo(f"  {i}. [WARN] {root.path} (unavailable)")
+            has_error = True
+            _err(f"  {i}. [ERROR] {root.path} (unavailable)")
 
     typer.echo()
     typer.echo("Diagnostics complete.")
+    if has_error:
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -191,7 +224,19 @@ def init_config(
         raise typer.Exit(code=1)
 
     example = generate_example_config()
-    output_path.write_text(example, encoding="utf-8")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    import tempfile as _tempfile
+
+    fd, temp_name = _tempfile.mkstemp(
+        prefix=f".{output_path.name}.", suffix=".tmp", dir=output_path.parent
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(example)
+        os.replace(temp_name, output_path)
+    except BaseException:
+        Path(temp_name).unlink(missing_ok=True)
+        raise
     typer.echo(f"Example configuration written to: {output_path}")
     typer.echo("Edit the file to configure your scan roots and settings")
 
@@ -220,6 +265,24 @@ def scan(
         # "you have not chosen a library". Say which one it is.
         _err(f"No scan roots configured — add [[roots]] to {config_path}")
         raise typer.Exit(code=1) from None
+
+    health = check_video_tools(config)
+    missing_required = health.missing_for_scan(config.matching.enabled)
+    if missing_required:
+        for kind in missing_required:
+            status = health.status_for(kind)
+            _err(
+                f"Cannot scan: {display_name(kind)} was not found "
+                f"(configured: {status.configured})."
+            )
+        _err("Install FFmpeg with: winget install --id Gyan.FFmpeg -e")
+        _err(f"Or set ffprobe.executable_path and matching.ffmpeg_path in {config_path}.")
+        raise typer.Exit(code=1) from None
+    if not health.ffmpeg.found:
+        typer.echo(
+            "Warning: FFmpeg was not found. Previews and perceptual matching are unavailable.",
+            err=True,
+        )
 
     # Setup logging
     setup_logging(
@@ -329,8 +392,6 @@ def scan(
             if len(result["errors"]) > 10:
                 typer.echo(f"  ... and {len(result['errors']) - 10} more")
 
-        repository.close()
-
         if result["status"] == ScanStatus.COMPLETED.value:
             return
         elif result["status"] == ScanStatus.INTERRUPTED.value:
@@ -338,14 +399,16 @@ def scan(
         else:
             raise typer.Exit(code=1)
 
+    except typer.Exit:
+        raise
     except KeyboardInterrupt:
         handle_interrupt()
-        repository.close()
         raise typer.Exit(code=130) from None
     except Exception as e:
         _err(f"Scan failed: {e}")
-        repository.close()
         raise typer.Exit(code=1) from None
+    finally:
+        repository.close()
 
 
 @app.command()
@@ -565,12 +628,13 @@ def report(
         else:
             typer.echo(report_content)
 
-        repository.close()
-
+    except typer.Exit:
+        raise
     except Exception as e:
         _err(f"Error exporting report: {e}")
-        repository.close()
         raise typer.Exit(code=1) from None
+    finally:
+        repository.close()
 
 
 @app.command()

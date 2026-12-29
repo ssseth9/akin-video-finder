@@ -545,9 +545,7 @@ def save_config(config: Config, path: Path) -> None:
     text = _set_top_level_key(
         text, "include_path_contains", _toml_str(config.include_path_contains)
     )
-    text = _set_top_level_key(
-        text, "include_hidden", "true" if config.include_hidden else "false"
-    )
+    text = _set_top_level_key(text, "include_hidden", "true" if config.include_hidden else "false")
     text = _set_table_keys(
         text,
         "actions",
@@ -588,6 +586,36 @@ def save_config(config: Config, path: Path) -> None:
     if any(key in text for key in _RETIRED_MATCHING_OPTIONS):
         text = _set_table_keys(text, "matching", dict.fromkeys(_RETIRED_MATCHING_OPTIONS))
     path.write_text(text, encoding="utf-8")
+
+
+def save_tool_paths(
+    path: Path,
+    *,
+    ffmpeg_path: str | None = None,
+    ffprobe_path: str | None = None,
+) -> None:
+    """Save explicit FFmpeg and FFprobe paths without touching other settings.
+
+    Paths inside a frozen build's ``_MEIPASS`` temporary directory are skipped,
+    so an automatic repair never writes a temporary extraction path into the
+    user's config.
+    """
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    if ffmpeg_path and not _is_bundled_temp_path(ffmpeg_path):
+        text = _set_table_keys(text, "matching", {"ffmpeg_path": _toml_str(ffmpeg_path)})
+    if ffprobe_path and not _is_bundled_temp_path(ffprobe_path):
+        text = _set_table_keys(text, "ffprobe", {"executable_path": _toml_str(ffprobe_path)})
+    path.write_text(text, encoding="utf-8")
+
+
+def _is_bundled_temp_path(value: str) -> bool:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if not meipass:
+        return False
+    try:
+        return Path(value).resolve(strict=False).is_relative_to(Path(meipass).resolve(strict=False))
+    except OSError:
+        return False
 
 
 def generate_example_config() -> str:
@@ -684,7 +712,7 @@ ffmpeg_path = "ffmpeg"        # Path to ffmpeg executable
 frame_timeout_seconds = 30    # Timeout per frame extraction
 frame_width = 16              # Normalized frame width for fingerprints
 frame_height = 16             # Normalized frame height for fingerprints
-min_frames = 8                # Minimum frames sampled per video
+min_frames = 16               # Minimum frames sampled per video
 max_frames = 96               # Maximum frames sampled per video
 target_frame_interval_seconds = 30.0  # Roughly one frame per N seconds
 duration_tolerance_ratio = 0.02       # Candidate gate: relative duration slack
@@ -697,13 +725,13 @@ duration_tolerance_seconds = 5.0      # Candidate gate: absolute duration slack
 min_duration_ratio = 0.88
 frame_match_max_distance = 0.10       # Normalized mean pixel difference per frame
 very_likely_threshold = 0.9   # Matching-frame fraction for VERY_LIKELY
-very_likely_mean_distance = 0.08  # Mean pixel distance bound for strong evidence
+very_likely_mean_distance = 0.09  # Mean pixel distance bound for strong evidence
 possible_threshold = 0.7      # Matching-frame fraction for POSSIBLE
 possible_min_matched_frames = 6  # Min strongly-matched frames for POSSIBLE (partial overlap)
 signature_frames = 8            # Sparse frames hashed per file for candidate blocking
 signature_min_shared_frames = 2 # Sparse frames that must match for a pair to be compared
 signature_max_bucket_files = 200  # Skip uninformative hash slices larger than this
-signature_min_band_hits = 2       # Shared 16-bit band keys required before pair verification
+signature_min_band_hits = 1       # Shared 16-bit band keys required before pair verification
 head_bag_enabled = true           # Dense opening-minute hashes: finds a copy behind a prepended ad
 head_bag_seconds = 90.0           # Seconds decoded from each file's start for that index
 head_bag_fps = 1.0                # Samples per second over that window

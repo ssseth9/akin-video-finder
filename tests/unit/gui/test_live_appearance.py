@@ -31,9 +31,7 @@ def test_theme_change_rebuilds_in_place_and_keeps_view_state(tmp_path, qapp):
     )
     cfg = replace(
         cfg,
-        reporting=replace(
-            cfg.reporting, output_directory=str(tmp_path / "reports")
-        ),
+        reporting=replace(cfg.reporting, output_directory=str(tmp_path / "reports")),
     )
     repo = DatabaseRepository(tmp_path / "v.db")
     old = gui_app.MainWindow(cfg, repo, tmp_path / "config.toml", defer_review=True)

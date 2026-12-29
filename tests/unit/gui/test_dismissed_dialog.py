@@ -8,6 +8,7 @@ one-at-a-time undo, so the way back was a few thousand clicks.
 
 import json
 import os
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
@@ -263,8 +264,10 @@ def test_no_hidden_matches_says_so_instead_of_an_empty_table(library) -> None:
     dlg = _dialog(_open())
     dlg._undismiss_many(list(dlg._row_items))
 
-    assert dlg._hint.text() == "No hidden matches — matches you hide in Results appear here."
-    assert dlg._hint.isHidden() is False
+    assert dlg._empty_state.title_label.text() == "No hidden matches"
+    assert "Results" in dlg._empty_state.body_label.text()
+    assert dlg._empty_state.isHidden() is False
+    assert dlg._hint.isHidden() is True
     assert dlg.table.isHidden() is True
     assert dlg._filter.isHidden() is True
     assert not dlg._undo_shown.isEnabled()
@@ -292,3 +295,39 @@ def test_the_bulk_button_count_is_grammatical_for_one_match(library) -> None:
     assert dlg._visible_items()
     assert len(dlg._visible_items()) == 1
     assert dlg._undo_shown.text() == "Show all 1 match…"
+
+
+def test_the_bulk_button_uses_matches_for_a_plural(library) -> None:
+    _open, _repo, _ids, _root = library
+    dlg = _dialog(_open())
+
+    dlg._filter.setText("05:35")
+
+    assert len(dlg._visible_items()) == 2
+    assert dlg._undo_shown.text() == "Show all 2 matches…"
+
+
+def test_a_locked_database_is_reported_and_nothing_is_lost(library, monkeypatch) -> None:
+    """A scan writing at the same time must not make the buttons look dead."""
+    _open, repo, _ids, _root = library
+    win = _open()
+    dlg = _dialog(win)
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        gui_app.QMessageBox, "warning", lambda *args, **kwargs: warnings.append(args)
+    )
+    before_dismissed = set(win.dismissed)
+    repo.conn.execute("PRAGMA busy_timeout = 50")
+    lock = sqlite3.connect(repo.db_path)
+    try:
+        lock.execute("BEGIN IMMEDIATE")
+        dlg._on_cell_clicked(0, 5)
+    finally:
+        lock.rollback()
+        lock.close()
+
+    assert warnings
+    assert dlg.table.rowCount() == 3
+    assert win.dismissed == before_dismissed
+    assert len(repo.get_dismissed_pairs()) == 3
+

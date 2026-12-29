@@ -124,9 +124,7 @@ class TestPlanRemovals:
 
 
 class TestProtectionAtExecution:
-    def test_execute_rechecks_protection(
-        self, repo: DatabaseRepository, tmp_path: Path
-    ) -> None:
+    def test_execute_rechecks_protection(self, repo: DatabaseRepository, tmp_path: Path) -> None:
         protected_dir = tmp_path / "masters"
         protected_dir.mkdir()
         video = protected_dir / "keep.mp4"
@@ -145,9 +143,7 @@ class TestProtectionAtExecution:
         assert video.exists()
         assert plan.skipped[-1].reason == "protected folder"
 
-    def test_move_rechecks_protection(
-        self, repo: DatabaseRepository, tmp_path: Path
-    ) -> None:
+    def test_move_rechecks_protection(self, repo: DatabaseRepository, tmp_path: Path) -> None:
         protected_dir = tmp_path / "masters"
         protected_dir.mkdir()
         video = protected_dir / "keep.mp4"
@@ -166,9 +162,7 @@ class TestProtectionAtExecution:
         assert video.exists()
         assert plan.skipped[-1].reason == "protected folder"
 
-    def test_delete_rechecks_protection(
-        self, repo: DatabaseRepository, tmp_path: Path
-    ) -> None:
+    def test_delete_rechecks_protection(self, repo: DatabaseRepository, tmp_path: Path) -> None:
         protected_dir = tmp_path / "masters"
         protected_dir.mkdir()
         video = protected_dir / "keep.mp4"
@@ -276,9 +270,7 @@ class TestExecuteAndRestore:
         assert video.read_bytes() == b"changed payload"
         assert any("changed since plan" in skipped.reason for skipped in plan.skipped)
 
-    def test_a_pending_action_is_restorable(
-        self, repo: DatabaseRepository, tmp_path: Path
-    ) -> None:
+    def test_a_pending_action_is_restorable(self, repo: DatabaseRepository, tmp_path: Path) -> None:
         video = tmp_path / "clip.mp4"
         video.write_bytes(b"payload")
         scan_id = repo.create_scan("0.1.0")
@@ -303,6 +295,17 @@ class TestExecuteAndRestore:
         assert service.restore_action(action_id)
         assert video.read_bytes() == b"payload"
         assert repo.get_action_by_id(action_id)["status"] == "restored"
+
+
+class TestDestinationDedupe:
+    def test_exhausted_suffixes_fail_closed(self, tmp_path: Path) -> None:
+        base = tmp_path / "clip.mp4"
+        base.write_bytes(b"x")
+        for index in range(1, 1000):
+            (tmp_path / f"clip__{index}.mp4").write_bytes(b"x")
+
+        with pytest.raises(FileExistsError):
+            ActionService._dedupe_destination(base)
 
 
 class TestPendingRemoveIds:

@@ -526,6 +526,11 @@ class DatabaseRepository:
 
     # Probe metadata operations
 
+    def get_all_probe_metadata(self) -> dict[int, dict[str, Any]]:
+        """Get every probe metadata row keyed by file id in one query."""
+        cursor = self.conn.execute("SELECT * FROM probe_metadata")
+        return {int(row["file_id"]): dict(row) for row in cursor.fetchall()}
+
     def get_probe_metadata(self, file_id: int) -> dict[str, Any] | None:
         """Get probe metadata for a file.
 
@@ -544,9 +549,7 @@ class DatabaseRepository:
         row = cursor.fetchone()
         return dict(row) if row else None
 
-    def get_probe_metadata_many(
-        self, file_ids: Iterable[int]
-    ) -> dict[int, dict[str, Any]]:
+    def get_probe_metadata_many(self, file_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
         """Load cached probe rows for a page of files in one query."""
         ids = list(file_ids)
         if not ids:
@@ -1197,7 +1200,7 @@ class DatabaseRepository:
             """
             SELECT DISTINCT file_a_id, file_b_id FROM pair_comparisons
             WHERE classification != 'REJECTED'
-              AND evidence LIKE '%"mode": "offset-probe"%'
+              AND evidence_mode = 'offset-probe'
             """
         )
         return [(int(row[0]), int(row[1])) for row in cursor.fetchall()]
@@ -1239,8 +1242,7 @@ class DatabaseRepository:
             chunk = ids[start : start + 400]
             placeholders = ",".join("?" for _ in chunk)
             cursor = self.conn.execute(
-                f"SELECT file_id, sha256 FROM exact_hashes"
-                f" WHERE file_id IN ({placeholders})",
+                f"SELECT file_id, sha256 FROM exact_hashes WHERE file_id IN ({placeholders})",
                 chunk,
             )
             hashes.update({int(row[0]): str(row[1]) for row in cursor.fetchall()})
@@ -1311,14 +1313,22 @@ class DatabaseRepository:
             Comparison record ID.
         """
         now = datetime.now(UTC).isoformat()
+        evidence_mode: str | None = None
+        if evidence:
+            try:
+                parsed_evidence = json.loads(evidence)
+                if isinstance(parsed_evidence, dict) and parsed_evidence.get("mode") is not None:
+                    evidence_mode = str(parsed_evidence["mode"])
+            except (TypeError, ValueError):
+                evidence_mode = None
         cursor = self.conn.execute(
             """
             INSERT OR REPLACE INTO pair_comparisons (
                 scan_id, file_a_id, file_b_id, algorithm_version, classification,
                 match_fraction, mean_frame_distance, frames_compared,
-                duration_difference, evidence, created_at
+                duration_difference, evidence, evidence_mode, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 scan_id,
@@ -1331,6 +1341,7 @@ class DatabaseRepository:
                 frames_compared,
                 duration_difference,
                 evidence,
+                evidence_mode,
                 now,
             ),
         )
@@ -1472,7 +1483,7 @@ class DatabaseRepository:
             ).fetchone()
             if other:
                 return False
-        elif sha256_value:
+        if sha256_value:
             other = self.conn.execute(
                 """
                 SELECT 1 FROM exact_hashes h
@@ -1514,6 +1525,36 @@ class DatabaseRepository:
             ),
         )
         return True
+
+    def forget_deleted_content(self, file_id: int) -> int:
+        """Forget the remembered removed-content identities for a restored file."""
+        content = self.conn.execute(
+            "SELECT content_key FROM content_signatures WHERE file_id = ?",
+            (file_id,),
+        ).fetchone()
+        hash_row = self.conn.execute(
+            "SELECT sha256 FROM exact_hashes WHERE file_id = ?",
+            (file_id,),
+        ).fetchone()
+        content_key_value = content["content_key"] if content else None
+        sha256_value = hash_row["sha256"] if hash_row else None
+        removed = 0
+        if content_key_value:
+            cursor = self.conn.execute(
+                "DELETE FROM deleted_content WHERE content_key = ?",
+                (content_key_value,),
+            )
+            removed += int(cursor.rowcount)
+        if sha256_value:
+            cursor = self.conn.execute(
+                """
+                DELETE FROM deleted_content
+                WHERE sha256 = ? OR content_key = ?
+                """,
+                (sha256_value, f"sha256:{sha256_value}"),
+            )
+            removed += int(cursor.rowcount)
+        return removed
 
     def get_deleted_content_keys(self) -> set[str]:
         """Every content key remembered as removed."""

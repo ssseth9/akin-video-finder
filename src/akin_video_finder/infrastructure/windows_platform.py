@@ -1,8 +1,9 @@
 """Windows-specific platform utilities."""
 
+import contextlib
 import os
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 
 def is_reparse_point(path: Path) -> bool:
@@ -106,12 +107,26 @@ ERROR_ACCESS_DENIED: Final = 5
 ERROR_SHARING_VIOLATION: Final = 32
 ERROR_LOCK_VIOLATION: Final = 33
 
-# SHFileOperationW opcodes/flags for Recycle Bin deletes
+# SHFileOperationW opcodes/flags (kept for callers/tests that inspect them)
 FO_DELETE: Final = 0x3
 FOF_ALLOWUNDO: Final = 0x40
 FOF_NOCONFIRMATION: Final = 0x10
 FOF_SILENT: Final = 0x4
 FOF_NOERRORUI: Final = 0x400
+FOF_WANTNUKEWARNING: Final = 0x4000
+
+# IFileOperation flags (shobjidl_core.h). FOFX_RECYCLEONDELETE makes the
+# operation fail instead of permanently deleting when the item cannot be
+# recycled, which is what keeps this path safe.
+FOFX_RECYCLEONDELETE: Final = 0x00080000
+RECYCLE_OPERATION_FLAGS: Final = (
+    FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOFX_RECYCLEONDELETE
+)
+
+# COM constants
+_CLSCTX_ALL: Final = 23
+_COINIT_APARTMENTTHREADED: Final = 0x2
+_RPC_E_CHANGED_MODE: Final = -2147417850  # 0x80010106
 
 # SHAppBarMessage: the taskbar's registered rectangle and the edges it
 # reports. The registration survives auto-hide, so this is the only way to
@@ -152,9 +167,7 @@ def taskbar_edge_and_thickness() -> tuple[int, int] | None:
     data = APPBARDATA()
     data.cbSize = ctypes.sizeof(data)
     try:
-        answer = ctypes.windll.shell32.SHAppBarMessage(
-            ABM_GETTASKBARPOS, ctypes.byref(data)
-        )
+        answer = ctypes.windll.shell32.SHAppBarMessage(ABM_GETTASKBARPOS, ctypes.byref(data))
     except (AttributeError, OSError):
         return None
     if not answer:
@@ -194,16 +207,51 @@ def is_lock_violation_error(error: OSError) -> bool:
     return error.winerror in (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION)
 
 
+def _guid(text: str) -> Any:
+    """Build a ctypes GUID from a braced GUID string."""
+    import ctypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_ulong),
+            ("Data2", ctypes.c_ushort),
+            ("Data3", ctypes.c_ushort),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    parts = text.strip("{}").split("-")
+    data4 = bytes.fromhex(parts[3] + parts[4])
+    return GUID(
+        int(parts[0], 16),
+        int(parts[1], 16),
+        int(parts[2], 16),
+        (ctypes.c_ubyte * 8)(*data4),
+    )
+
+
+def _com_call(pointer: Any, index: int, *types: Any) -> Any:
+    """Return a callable for one COM vtable slot."""
+    import ctypes
+
+    vtable = ctypes.cast(pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    prototype = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *types)
+    return prototype(vtable[index])
+
+
 def send_to_recycle_bin(path: Path) -> bool:
-    """Send a file to the Windows Recycle Bin via SHFileOperationW.
+    """Send a file to the Windows Recycle Bin through IFileOperation.
+
+    The recycle-only flag makes Windows fail the operation when the item
+    cannot be recycled instead of silently deleting it permanently. The
+    caller quarantines the file on any False result.
 
     Args:
         path: The file to recycle.
 
     Returns:
-        True when the shell accepted the recycle. False on non-Windows,
-        a shell error, or user abort — the caller decides whether to
-        fall back to a permanent delete.
+        True only when the shell confirmed a non-aborted recycle and the
+        source path is gone. False on non-Windows, a shell error, refusal,
+        or user abort.
     """
     import sys
 
@@ -212,26 +260,83 @@ def send_to_recycle_bin(path: Path) -> bool:
     import ctypes
     from ctypes import wintypes
 
-    class SHFILEOPSTRUCTW(ctypes.Structure):
-        _fields_ = [
-            ("hwnd", wintypes.HWND),
-            ("wFunc", wintypes.UINT),
-            ("pFrom", wintypes.LPCWSTR),
-            ("pTo", wintypes.LPCWSTR),
-            ("fFlags", wintypes.WORD),
-            ("fAnyOperationsAborted", wintypes.BOOL),
-            ("hNameMappings", wintypes.LPVOID),
-            ("lpszProgressTitle", wintypes.LPCWSTR),
-        ]
+    ole32 = ctypes.windll.ole32
+    shell32 = ctypes.windll.shell32
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CoCreateInstance.restype = ctypes.c_long
+    shell32.SHCreateItemFromParsingName.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
 
-    op = SHFILEOPSTRUCTW()
-    op.hwnd = None
-    op.wFunc = FO_DELETE
-    # pFrom must be double-NUL terminated — Python appends one NUL
-    op.pFrom = str(path) + "\0"
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    initialized = False
+    shell_item = ctypes.c_void_p()
+    operation = ctypes.c_void_p()
     try:
-        result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        hr = ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
+        if hr >= 0:
+            initialized = True
+        elif hr != _RPC_E_CHANGED_MODE:
+            return False
+
+        clsid = _guid("{3AD05575-8857-4850-9277-11B85BDB8E09}")
+        iid_operation = _guid("{947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8}")
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(clsid),
+            None,
+            _CLSCTX_ALL,
+            ctypes.byref(iid_operation),
+            ctypes.byref(operation),
+        )
+        if hr < 0 or not operation.value:
+            return False
+
+        iid_shell_item = _guid("{43826D1E-E718-42EE-BC55-A1E261C37BFE}")
+        hr = shell32.SHCreateItemFromParsingName(
+            str(path),
+            None,
+            ctypes.byref(iid_shell_item),
+            ctypes.byref(shell_item),
+        )
+        if hr < 0 or not shell_item.value:
+            return False
+
+        set_flags = _com_call(operation, 5, wintypes.DWORD)
+        if set_flags(operation, RECYCLE_OPERATION_FLAGS) < 0:
+            return False
+
+        delete_item = _com_call(operation, 18, ctypes.c_void_p, ctypes.c_void_p)
+        if delete_item(operation, shell_item, None) < 0:
+            return False
+
+        perform = _com_call(operation, 21)
+        if perform(operation) < 0:
+            return False
+
+        aborted = wintypes.BOOL(False)
+        get_aborted = _com_call(operation, 22, ctypes.POINTER(wintypes.BOOL))
+        if get_aborted(operation, ctypes.byref(aborted)) < 0 or aborted.value:
+            return False
+        return not path.exists()
     except (AttributeError, OSError):
         return False
-    return result == 0 and not op.fAnyOperationsAborted
+    finally:
+        for pointer in (shell_item, operation):
+            if pointer.value:
+                with contextlib.suppress(Exception):
+                    _com_call(pointer, 2)(pointer)
+        if initialized:
+            ole32.CoUninitialize()

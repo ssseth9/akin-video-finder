@@ -1,9 +1,9 @@
 """Both sides of the Compare pairs window must be the same height.
 
-The keeper card carries an extra "Best copy" row, and the height match
-used to run once at construction — before the cards had their real width
-and therefore their real sheet-image height. The result was one sheet
-sitting a whole row higher than the other.
+The removal-recommendation badge appears on one card only, and the height match
+used to run once at construction — before the cards had their real width and
+therefore their real sheet-image height. The result was one sheet sitting a
+whole row higher than the other.
 """
 
 import os
@@ -80,8 +80,8 @@ def test_compare_cards_share_one_height(window, qapp):
 
         cards = dialog._dialog_cards
         assert len(cards) == 2
-        # One side is the keeper, so it really does own the extra row
-        assert sorted(c.is_keeper for c in cards) == [False, True]
+        # One side is the removal recommendation, so the badge row differs
+        assert sorted(c.recommend_remove for c in cards) == [False, True]
         assert cards[0].height() == cards[1].height()
         assert cards[0].height() > 0
     finally:

@@ -154,9 +154,7 @@ def test_window_caps_at_pair_width_on_an_ultrawide(window, qapp, monkeypatch):
     dialog = _fit_to(window, qapp, monkeypatch, QRect(0, 0, 3440, 1400))
     try:
         assert dialog.width() == gui_app._COMPARE_PAIR_WIDTH
-        assert all(
-            card.width() == gui_app.CARD_MAX_WIDTH for card in dialog._dialog_cards
-        )
+        assert all(card.width() == gui_app.CARD_MAX_WIDTH for card in dialog._dialog_cards)
     finally:
         dialog.close()
         dialog.deleteLater()
@@ -167,9 +165,7 @@ def test_window_fits_its_content_and_is_centred(window, qapp, monkeypatch):
     dialog = _fit_to(window, qapp, monkeypatch, available)
     try:
         margins = dialog.layout().contentsMargins()
-        needed = (
-            dialog._content.sizeHint().height() + margins.top() + margins.bottom()
-        )
+        needed = dialog._content.sizeHint().height() + margins.top() + margins.bottom()
         assert dialog.height() >= needed  # nothing cropped vertically
         assert dialog.height() <= available.height()  # never larger than the screen
         expected_y = available.y() + (available.height() - dialog.height()) // 2

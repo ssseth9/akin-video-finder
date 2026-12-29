@@ -11,7 +11,6 @@ from akin_video_finder.core.models import CancellationToken, DiscoveredFile, Fil
 from akin_video_finder.core.path_utils import get_path_key
 from akin_video_finder.infrastructure.windows_platform import (
     is_access_denied_error,
-    is_lock_violation_error,
     is_symbolic_link,
     should_follow_link,
 )
@@ -71,6 +70,8 @@ class FileScanner:
         self.min_size_bytes = max(0, int(min_size_bytes))
         self.max_size_bytes = max(0, int(max_size_bytes))
         self.include_path_contains = include_path_contains.casefold()
+        self.discovery_incomplete = False
+        self.discovery_errors: list[str] = []
 
     def _is_hidden_or_system(self, path: Path) -> bool:
         """True when a child entry is hidden, system, dot-prefixed, or a known system folder."""
@@ -221,6 +222,8 @@ class FileScanner:
             DiscoveryError: If the root is not accessible.
         """
         root = Path(root_path)
+        self.discovery_incomplete = False
+        self.discovery_errors = []
 
         if not root.exists():
             raise DiscoveryError(f"Root does not exist: {root_path}", root_path)
@@ -229,15 +232,30 @@ class FileScanner:
             raise DiscoveryError(f"Root is not a directory: {root_path}", root_path)
 
         if recursive:
-            yield from self._scan_recursive(root, root_id, cancellation_token)
+            visited: set[str] = set()
+            visited.add(self._resolved_dir_key(root))
+            yield from self._scan_recursive(root, root_id, cancellation_token, visited)
         else:
             yield from self._scan_nonrecursive(root, root_id, cancellation_token)
+
+    def _resolved_dir_key(self, directory: Path) -> str:
+        try:
+            return get_path_key(directory.resolve(strict=False))
+        except OSError:
+            return get_path_key(directory)
+
+    def _note_discovery_error(self, path: Path, error: object) -> None:
+        self.discovery_incomplete = True
+        message = f"{path}: {error}"
+        self.discovery_errors.append(message)
+        logger.warning("Skipping unreadable entry %s", message)
 
     def _scan_recursive(
         self,
         directory: Path,
         root_id: int,
         cancellation_token: CancellationToken | None = None,
+        visited: set[str] | None = None,
     ) -> Iterator[DiscoveredFile]:
         """Recursively scan a directory.
 
@@ -249,6 +267,8 @@ class FileScanner:
         Yields:
             DiscoveredFile objects.
         """
+        if visited is None:
+            visited = set()
         try:
             for entry in directory.iterdir():
                 if cancellation_token:
@@ -259,6 +279,8 @@ class FileScanner:
                 try:
                     if not self.include_hidden and self._is_hidden_or_system(entry):
                         continue
+                    if not should_follow_link(entry, self.follow_symlinks):
+                        continue
                     if entry.is_file() and self.should_include_file(entry):
                         yield self._create_discovered_file(entry, root_id)
                     elif (
@@ -266,21 +288,24 @@ class FileScanner:
                         and self.should_recurse_directory(entry)
                         and not self._dir_excluded(entry)
                     ):
+                        resolved_key = self._resolved_dir_key(entry)
+                        if resolved_key in visited:
+                            continue
+                        visited.add(resolved_key)
                         try:
-                            yield from self._scan_recursive(entry, root_id, cancellation_token)
+                            yield from self._scan_recursive(
+                                entry, root_id, cancellation_token, visited
+                            )
                         except DiscoveryError as e:
                             # One unreadable subdirectory must not discard the
                             # readable siblings that were already found.
-                            logger.warning("Skipping unreadable directory %s: %s", entry, e)
+                            self._note_discovery_error(entry, e)
                             continue
                 except OSError as e:
-                    # Log error but continue scanning other files
-                    if is_access_denied_error(e) or is_lock_violation_error(e):
-                        # Skip inaccessible files/directories
-                        continue
-                    else:
-                        # Other errors, continue
-                        continue
+                    # One unreadable entry must not discard readable siblings,
+                    # and the walk is partial so unseen files are not missing.
+                    self._note_discovery_error(entry, e)
+                    continue
 
         except OSError as e:
             if is_access_denied_error(e):
@@ -316,10 +341,12 @@ class FileScanner:
                 try:
                     if not self.include_hidden and self._is_hidden_or_system(entry):
                         continue
+                    if not should_follow_link(entry, self.follow_symlinks):
+                        continue
                     if entry.is_file() and self.should_include_file(entry):
                         yield self._create_discovered_file(entry, root_id)
-                except OSError:
-                    # Skip files that can't be accessed
+                except OSError as e:
+                    self._note_discovery_error(entry, e)
                     continue
 
         except OSError as e:

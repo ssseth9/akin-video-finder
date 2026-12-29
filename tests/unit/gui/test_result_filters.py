@@ -89,12 +89,8 @@ def test_removed_content_suppresses_a_returning_copy(window):
     window.content_keys = {1: "content-1", 2: "content-2"}
     window.deleted_content_keys = {"content-1"}
 
-    assert window._pair_dismissed(
-        {"file_a_id": 1, "file_b_id": 2, "match_fraction": 0.95}
-    )
-    assert not window._pair_dismissed(
-        {"file_a_id": 3, "file_b_id": 4, "match_fraction": 0.80}
-    )
+    assert window._pair_dismissed({"file_a_id": 1, "file_b_id": 2, "match_fraction": 0.95})
+    assert not window._pair_dismissed({"file_a_id": 3, "file_b_id": 4, "match_fraction": 0.80})
 
 
 def test_compact_mode_resizes_existing_cards_without_rebuilding(window, qapp):
@@ -107,13 +103,5 @@ def test_compact_mode_resizes_existing_cards_without_rebuilding(window, qapp):
 
     assert window._result_compact is True
     assert {fid: list(cards) for fid, cards in window.cards.items()} == cards_before
-    assert all(
-        card.image_label._crop_top
-        for cards in window.cards.values()
-        for card in cards
-    )
-    assert all(
-        card.image_label.height() < 200
-        for cards in window.cards.values()
-        for card in cards
-    )
+    assert all(card.image_label._crop_top for cards in window.cards.values() for card in cards)
+    assert all(card.image_label.height() < 200 for cards in window.cards.values() for card in cards)

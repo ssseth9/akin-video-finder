@@ -232,6 +232,28 @@ class TestHeadBagCache:
         assert repo.bags[1]["frame_count"] == 7
         assert repo.bags[1]["algorithm_version"] == service._bag_version
 
+    def test_each_bag_is_committed_as_it_is_written(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Holding the writer lock across slow decodes blocks GUI review actions."""
+
+        class CommittingRepo(_BagRepo):
+            def __init__(self) -> None:
+                super().__init__()
+                self.commits = 0
+
+            def commit(self) -> None:
+                self.commits += 1
+
+        repo = CommittingRepo()
+        service = _service(repo)
+        _patch_decode(monkeypatch, [5, 6, 7, 8, 9, 10, 11])
+
+        service._ensure_head_bags([_row(1), _row(2)], PerceptualMatchResult(), None)
+
+        assert len(repo.writes) == 2
+        assert repo.commits >= 2
+
     def test_a_failed_decode_is_reported_and_not_cached(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -246,7 +268,7 @@ class TestHeadBagCache:
 
         assert bags == {}
         assert repo.writes == []
-        assert any("Head window failed" in message for message in result.errors)
+        assert any("Matching video starts failed" in message for message in result.errors)
 
     def test_the_window_stops_at_the_end_of_a_short_file(
         self, monkeypatch: pytest.MonkeyPatch

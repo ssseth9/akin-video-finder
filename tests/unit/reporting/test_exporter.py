@@ -78,6 +78,23 @@ def test_csv_export_has_one_line_per_row(tmp_path):
     assert len(content.splitlines()) == 3
 
 
+def test_csv_escapes_formula_like_text_cells(tmp_path):
+    repo, scan_id = _repo_with_evidence(tmp_path, None)
+    try:
+        file_id = repo.conn.execute("SELECT id FROM files ORDER BY id LIMIT 1").fetchone()[0]
+        repo.conn.execute(
+            "UPDATE files SET file_name = ?, original_path = ? WHERE id = ?",
+            ("=cmd|' /C calc'!A0", "+danger.mp4", file_id),
+        )
+        repo.commit()
+        content = export_csv_report(repo, scan_id)
+    finally:
+        repo.close()
+
+    assert "'=cmd|' /C calc'!A0" in content
+    assert "'+danger.mp4" in content
+
+
 def test_json_export_includes_configuration_and_actions(tmp_path):
     repo, scan_id = _repo_with_evidence(tmp_path, None)
     try:
