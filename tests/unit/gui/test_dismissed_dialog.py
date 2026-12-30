@@ -330,4 +330,3 @@ def test_a_locked_database_is_reported_and_nothing_is_lost(library, monkeypatch)
     assert dlg.table.rowCount() == 3
     assert win.dismissed == before_dismissed
     assert len(repo.get_dismissed_pairs()) == 3
-

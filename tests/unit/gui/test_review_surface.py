@@ -710,9 +710,7 @@ def test_compare_opens_window_modal_so_the_frame_overlay_can_take_focus(
     assert seen == [Qt.WindowModality.WindowModal]
 
 
-def test_a_compare_card_frame_opens_the_overlay_over_the_main_window(
-    review, monkeypatch
-) -> None:
+def test_a_compare_card_frame_opens_the_overlay_over_the_main_window(review, monkeypatch) -> None:
     win, _repo, _ids = review
     monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: b"")
     dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
@@ -721,9 +719,7 @@ def test_a_compare_card_frame_opens_the_overlay_over_the_main_window(
     try:
         dialog._dialog_cards[0].frame_requested.emit(1.0)
         QApplication.processEvents()
-        overlay = next(
-            o for o in gui_app._FRAME_OVERLAYS if o.isVisible() and o._host is win
-        )
+        overlay = next(o for o in gui_app._FRAME_OVERLAYS if o.isVisible() and o._host is win)
         assert overlay._cover is dialog
         overlay.close()
         QApplication.processEvents()

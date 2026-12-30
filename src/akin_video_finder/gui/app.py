@@ -410,9 +410,7 @@ def _picker_start_directory(remembered: str | None) -> str:
     """Start a folder picker at the last folder, Videos, or the home folder."""
     if remembered and Path(remembered).is_dir():
         return remembered
-    videos = QStandardPaths.writableLocation(
-        QStandardPaths.StandardLocation.MoviesLocation
-    )
+    videos = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.MoviesLocation)
     if videos and Path(videos).is_dir():
         return videos
     return str(Path.home())
@@ -2764,6 +2762,7 @@ class FrameOverlay(QWidget):
             self.isVisible()
             and isinstance(watched, QWidget)
             and watched.window() is not self
+            and isinstance(event, QKeyEvent)
             and event.type() in (QEvent.Type.KeyPress, QEvent.Type.ShortcutOverride)
         ):
             if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
@@ -4199,11 +4198,14 @@ class ActionsDialog(QDialog):
                 ),
                 default=0,
             )
-            size_column_width = max(
-                widest_size,
-                header_view.sectionSizeHint(1),
-                table.fontMetrics().horizontalAdvance("999.99 GB"),
-            ) + 28
+            size_column_width = (
+                max(
+                    widest_size,
+                    header_view.sectionSizeHint(1),
+                    table.fontMetrics().horizontalAdvance("999.99 GB"),
+                )
+                + 28
+            )
             table.setColumnWidth(1, size_column_width)
             for row, removal in enumerate(plan.removals, start=1):
                 path = Path(removal.path)
@@ -4405,8 +4407,7 @@ class ActionsDialog(QDialog):
                 self,
                 "Move complete",
                 f"Moved {result['moved']} of {_count(len(plan.removals), 'file')}",
-                f"Destination: {dest}\nFailed: {result['failed']}\n"
-                f"Skipped: {result['skipped']}",
+                f"Destination: {dest}\nFailed: {result['failed']}\nSkipped: {result['skipped']}",
                 "Moved files:\n" + "\n".join(names) if names else "",
             )
             self.main_window.reload_data()
@@ -6045,6 +6046,12 @@ class MainWindow(QMainWindow):
         self._max_match_spin.setValue(self._result_max_match)
         self._max_match_spin.setSuffix("%")
         self._max_match_spin.setAccessibleName("Maximum match percentage")
+        # The Windows 11 style on PySide6 6.11.2 asks for 111 px per range
+        # field, 34 px more than Qt 6.12; the two empty stretches pushed the
+        # toolbar onto a second row at 1536 when the savings range was long.
+        # 96 px still shows "100%" and both steppers whole.
+        for spin in (self._min_match_spin, self._max_match_spin):
+            spin.setMaximumWidth(96)
         leading_row.addWidget(self._max_match_spin)
         self._min_match_spin.valueChanged.connect(self._on_result_filter_changed)
         self._max_match_spin.valueChanged.connect(self._on_result_filter_changed)
@@ -6055,7 +6062,9 @@ class MainWindow(QMainWindow):
         self._path_filter = QLineEdit(self._result_path_filter)
         self._path_filter.setPlaceholderText("Filter by path or file name")
         self._path_filter.setClearButtonEnabled(True)
-        self._path_filter.setMinimumWidth(240)
+        # 160 px shows the placeholder whole and leaves the toolbar room for
+        # long savings ranges at 1536; the 240 px floor forced a second row.
+        self._path_filter.setMinimumWidth(160)
         self._path_filter.setMaximumWidth(420)
         self._path_filter.setAccessibleName("Filter by path")
         self._path_filter.setStyleSheet(
@@ -6348,9 +6357,9 @@ class MainWindow(QMainWindow):
         FFmpeg for thousands of exact-timestamp sheets before the first page
         is even on screen. The first page is the one the user starts on, so
         all of its sheets are queued before Results is opened. The page is
-        never built with a card that still says "rendering…": the scan tab
-        holds the progress bar until this batch is done, then Results opens
-        with every visible pair complete.
+        never built with a card that still says "rendering…": the bottom
+        progress panel shows the batch on any tab, then Results opens with
+        every visible pair complete.
         """
         page = self._sorted_shown_pairs()[:RESULT_PAGE_SIZE]
         if not page:
@@ -7658,7 +7667,8 @@ class MainWindow(QMainWindow):
         """Block Results while its first page is still being drawn.
 
         A disabled tab cannot be opened, so no card is ever built for a sheet
-        that is still rendering. The scan tab carries the preview progress.
+        that is still rendering. The bottom progress panel carries the preview
+        progress, so the open tab stays put.
         """
         container = getattr(self, "_result_container", None)
         if container is None:
@@ -9366,9 +9376,7 @@ class MainWindow(QMainWindow):
         self._log_matching = len(visible)
         self._log_rendered = visible[-_SCAN_LOG_MAX_ROWS:]
         self.scan_log.setPlaceholderText(
-            _LOG_FILTER_EMPTY_TEXT
-            if self._scan_log_records and not visible
-            else _LOG_EMPTY_TEXT
+            _LOG_FILTER_EMPTY_TEXT if self._scan_log_records and not visible else _LOG_EMPTY_TEXT
         )
         self.scan_log.clear()
         if self._log_rendered:
@@ -9846,8 +9854,10 @@ class MainWindow(QMainWindow):
         self._log_scan_summary(result)
         # The scan renders the complete first Results page before the page is
         # opened. Results is disabled while that batch runs, so no card can
-        # ever appear with its sheet still drawing; the progress lives on the
-        # scan tab. Later pages are prepared before they are appended too.
+        # ever appear with its sheet still drawing; the bottom panel carries
+        # the progress on whichever tab is open, so the view stays put instead
+        # of jumping from the scan log to the Scan tab. Later pages are
+        # prepared before they are appended too.
         completed = result.get("status") == ScanStatus.COMPLETED.value
         self._preview_paths = set()
         if completed:
@@ -9861,7 +9871,6 @@ class MainWindow(QMainWindow):
         if self._rendering_previews:
             self._chime_when_previews_done = completed
             self._log(f"Preview: rendering {self._preview_total} contact sheets")
-            self.tabs.setCurrentIndex(0)
             self._set_results_tab_enabled(False)
             self._progress_panel.show()
             self._status_strip.hide()
@@ -10447,7 +10456,11 @@ def _apply_native_title_bar(window: QWidget, dark: bool | None) -> None:
     if dark is None or sys.platform != "win32":
         return
     app = QApplication.instance()
-    if app is not None and app.platformName() in {"offscreen", "minimal"}:
+    if (
+        app is not None
+        and isinstance(app, QGuiApplication)
+        and app.platformName() in {"offscreen", "minimal"}
+    ):
         return
     if not isinstance(window, QWidget) or not window.isWindow():
         return

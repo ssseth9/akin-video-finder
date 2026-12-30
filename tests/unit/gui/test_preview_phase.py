@@ -6,8 +6,8 @@ queued nothing and every first view showed "rendering…". A second regression
 gated only the opening pair and warmed the rest in the background: opening
 Results still showed unrendered cards inside the first fifty. These tests pin
 the current sequencing: every sheet the first page will show is rendered
-while the scan tab holds the progress bar and Results is disabled; a plain
-startup load renders nothing.
+while the bottom progress panel shows the batch and Results is disabled; a
+plain startup load renders nothing.
 """
 
 import os
@@ -130,6 +130,20 @@ class TestPreviewPhase:
 
         assert win._preview_total == 0
         assert win.tabs.isTabEnabled(result_index) is True
+        assert win.tabs.currentWidget() is win._result_container
+
+    def test_preview_rendering_keeps_the_open_scan_log_tab(self, window_many):
+        win, _repo, _calls = window_many
+        win.tabs.setCurrentWidget(win._log_tab)
+        win._on_scan_finished({"status": "completed"})
+
+        # Rendering previews must not pull the view away from the scan log;
+        # the bottom panel already shows the progress.
+        assert win._rendering_previews is True
+        assert win.tabs.currentWidget() is win._log_tab
+
+        _drain(win)
+
         assert win.tabs.currentWidget() is win._result_container
 
     def test_every_first_page_file_renders_before_the_page_opens(self, window_many):

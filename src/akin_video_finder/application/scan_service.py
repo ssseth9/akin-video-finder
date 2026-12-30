@@ -893,9 +893,7 @@ class ScanService:
         if probe_result.status == ProbeStatus.SUCCESS:
             return {"present": 1, "missing": 0, "error": 0, "cache_hit": 0}
         detail = (
-            probe_result.error_message
-            or probe_result.error_category
-            or probe_result.status.value
+            probe_result.error_message or probe_result.error_category or probe_result.status.value
         )
         return {
             "present": 1,

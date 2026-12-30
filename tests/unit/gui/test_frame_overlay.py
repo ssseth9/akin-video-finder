@@ -160,9 +160,7 @@ def test_closing_while_frames_load_keeps_the_loader_alive(qapp, tmp_path, monkey
     parent.close()
 
 
-def test_the_overlay_is_an_opaque_top_level_window_above_its_host(
-    qapp, tmp_path, monkeypatch
-):
+def test_the_overlay_is_an_opaque_top_level_window_above_its_host(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
     monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
     host = QWidget()
@@ -189,9 +187,7 @@ def test_the_overlay_is_an_opaque_top_level_window_above_its_host(
         host.close()
 
 
-def test_the_overlay_stays_alive_when_its_caller_drops_the_reference(
-    qapp, tmp_path, monkeypatch
-):
+def test_the_overlay_stays_alive_when_its_caller_drops_the_reference(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
     monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
     host = QWidget()
@@ -214,9 +210,7 @@ def test_the_overlay_stays_alive_when_its_caller_drops_the_reference(
     host.close()
 
 
-def test_the_overlay_covers_the_host_and_the_extra_window(
-    qapp, tmp_path, monkeypatch
-):
+def test_the_overlay_covers_the_host_and_the_extra_window(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
     monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
     host = QWidget()
@@ -228,9 +222,7 @@ def test_the_overlay_covers_the_host_and_the_extra_window(
     cover.resize(300, 220)
     cover.move(80, 90)
     cover.show()
-    overlay = gui_app.FrameOverlay(
-        host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg", cover=cover
-    )
+    overlay = gui_app.FrameOverlay(host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg", cover=cover)
     overlay.show()
     qapp.processEvents()
     try:
@@ -245,9 +237,7 @@ def test_the_overlay_covers_the_host_and_the_extra_window(
         host.close()
 
 
-def test_the_overlay_stays_full_screen_when_its_host_moves_or_resizes(
-    qapp, tmp_path, monkeypatch
-):
+def test_the_overlay_stays_full_screen_when_its_host_moves_or_resizes(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
     monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
     host = QWidget()

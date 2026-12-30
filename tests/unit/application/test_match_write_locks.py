@@ -28,9 +28,7 @@ def _seed_files(tmp_path: Path) -> tuple[DatabaseRepository, int, int]:
     repo.create_root_scan_state(scan_id, root_id, RootAvailability.AVAILABLE)
     for name in ("a.mp4", "b.mp4"):
         path = tmp_path / name
-        repo.create_file(
-            root_id, str(path), str(path).casefold(), name, ".mp4", 1, 10, scan_id
-        )
+        repo.create_file(root_id, str(path), str(path).casefold(), name, ".mp4", 1, 10, scan_id)
     repo.commit()
     return repo, scan_id, root_id
 

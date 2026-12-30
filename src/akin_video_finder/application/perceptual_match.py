@@ -518,7 +518,7 @@ def _correlation_matrix(mat_a: np.ndarray, mat_b: np.ndarray) -> np.ndarray:
     b = mat_b - mat_b.mean(axis=1, keepdims=True)
     a /= np.linalg.norm(a, axis=1, keepdims=True) + 1e-6
     b /= np.linalg.norm(b, axis=1, keepdims=True) + 1e-6
-    return a @ b.T
+    return np.asarray(a @ b.T)
 
 
 @dataclass(frozen=True)

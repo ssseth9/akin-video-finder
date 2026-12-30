@@ -232,9 +232,7 @@ class TestHeadBagCache:
         assert repo.bags[1]["frame_count"] == 7
         assert repo.bags[1]["algorithm_version"] == service._bag_version
 
-    def test_each_bag_is_committed_as_it_is_written(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_each_bag_is_committed_as_it_is_written(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Holding the writer lock across slow decodes blocks GUI review actions."""
 
         class CommittingRepo(_BagRepo):
