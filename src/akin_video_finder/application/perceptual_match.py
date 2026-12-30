@@ -2778,9 +2778,10 @@ class PerceptualMatchService:
                 for i, j, off in zip(cand_i, cand_j, cand_off, strict=True):
                     if lo_off <= off <= hi_off:
                         d = float(dist[i, j])
-                        if i not in best_per_i or d < best_per_i[i][1]:
-                            best_per_i[i] = (int(j), d)
-                pairs = sorted((int(i), j) for i, (j, _) in best_per_i.items())
+                        key = int(i)
+                        if key not in best_per_i or d < best_per_i[key][1]:
+                            best_per_i[key] = (int(j), d)
+                pairs = sorted((i, j) for i, (j, _) in best_per_i.items())
 
         matched = len(pairs)
         if pairs:

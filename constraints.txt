@@ -1,10 +1,12 @@
-# Runtime and PyInstaller versions audited in THIRD_PARTY_NOTICES.md.
+# Runtime, dev tool, and PyInstaller versions used by the public CI, the
+# release gate, and the snapshot build.
 # Release installs must use this file:
 #   python -m pip install -e ".[dev]" -c constraints.txt
 #
 # Pin the whole bundled runtime, not only the direct dependencies, so a fresh
 # snapshot cannot resolve a newer Qt, Typer, or transitive package that the
-# notice table does not cover.
+# notice table does not cover. The release gate refuses to pass when the
+# installed `.venv` differs from these pins.
 annotated-doc==0.0.5
 colorama==0.4.6
 markdown-it-py==4.2.0
@@ -19,6 +21,13 @@ shellingham==1.5.4
 shiboken6==6.11.2
 typer==0.27.2
 typing_extensions==4.16.0
+
+# Dev tools that run the public CI checks and the release gate.
+keep-the-why-lint==0.20.3.1
+mypy==2.5.0
+pytest==9.2.0
+pytest-cov==7.1.0
+ruff==0.17.8
 
 # Build tools whose output is shipped or shapes the bundle.
 altgraph==0.17.5
