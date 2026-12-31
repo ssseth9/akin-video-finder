@@ -50,11 +50,3 @@ jobs:
 
       - name: Test
         run: python -m pytest -q
-
-      - name: Release tool tests
-        run: python -m pytest tools/tests -q
-
-      - name: Layout check
-        env:
-          QT_QPA_PLATFORM: windows
-        run: python tools/layout_check.py

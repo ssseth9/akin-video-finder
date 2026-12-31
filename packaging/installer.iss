@@ -6,7 +6,7 @@
 ; packaging\bin\ at PyInstaller build time — nothing extra to install.
 
 #define AppName "Akin Video Finder"
-#define AppVersion "0.4.5"
+#define AppVersion "0.4.6"
 #define AppPublisher "Akin Video Finder Contributors"
 
 [Setup]
