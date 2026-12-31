@@ -616,6 +616,17 @@ class TestEmptyStates:
         assert win._append_folder_row(str(tmp_path / "new"), excluded=False) is True
         assert win._folders_hint.isHidden() is True
 
+    def test_folder_buttons_have_plain_labels(self, make_window, tmp_path):
+        win = make_window(_config(tmp_path))
+        labels = {button.text() for button in win._scan_left_card.findChildren(QPushButton)}
+        assert {
+            "Add scan folder",
+            "Add exclude folder",
+            "Add exclude pattern",
+        } <= labels
+        assert "Add scan folder" in win._folders_hint.text()
+        assert "+" not in win._folders_hint.text()
+
     def test_scan_log_placeholder(self, make_window, tmp_path):
         win = make_window(_config(tmp_path))
         assert "scan" in win.scan_log.placeholderText().lower()

@@ -1,3 +1,3 @@
 """Akin Video Finder - A Windows-native tool for finding duplicate videos."""
 
-__version__ = "0.4.4"
+__version__ = "0.4.5"

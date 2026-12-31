@@ -18,8 +18,19 @@ winget install --id Gyan.FFmpeg -e
 
 ```powershell
 python -m ruff check src tests tools
+python -m ruff format --check .
+python -m mypy src
 python -m pytest
 ```
+
+## Build
+
+```powershell
+.\build-exe.ps1
+iscc packaging\installer.iss
+```
+
+To bundle FFmpeg, place `ffmpeg.exe` and `ffprobe.exe` in `packaging\bin\`.
 
 ## Matching quality gate
 

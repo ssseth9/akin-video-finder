@@ -6143,7 +6143,7 @@ class MainWindow(QMainWindow):
             "F/G toggle the left/right removal mark"
         )
         self._compare_button.clicked.connect(self._show_compare)
-        apply_button_role(self._compare_button, "secondary")
+        apply_button_role(self._compare_button, "primary")
         actions_row.addWidget(self._compare_button)
         self._quarantine_button = QPushButton()
         self._quarantine_button.clicked.connect(self._show_actions_dialog)
@@ -7311,31 +7311,31 @@ class MainWindow(QMainWindow):
         left.addWidget(self.folders_table)
         self._resize_folders_table()
         # Two empty boxes with no explanation read as a broken screen
-        self._folders_hint = QLabel("No folders yet — drop one above, or use + Add folder.")
+        self._folders_hint = QLabel("No folders yet — drop one above, or use Add scan folder.")
         self._folders_hint.setFont(font_px(11, 400))
         self._folders_hint.setStyleSheet(f"color:{token('text_muted')};padding:4px 2px")
         left.addWidget(self._folders_hint)
         self._refresh_folders_hint()
-        folder_row = QHBoxLayout()
-        folder_row.setSpacing(6)
-        add = QPushButton("+ Add folder")
+        folder_buttons = QGridLayout()
+        folder_buttons.setContentsMargins(0, 0, 0, 0)
+        folder_buttons.setSpacing(6)
+        add = QPushButton("Add scan folder")
         apply_button_role(add, "secondary")
         add.clicked.connect(self._add_root_row)
-        add_excl = QPushButton("+ Exclude folder")
+        add_excl = QPushButton("Add exclude folder")
         apply_button_role(add_excl, "secondary")
         add_excl.clicked.connect(self._add_exclude_row)
-        add_pat = QPushButton("+ Exclude pattern")
+        add_pat = QPushButton("Add exclude pattern")
         apply_button_role(add_pat, "secondary")
         add_pat.setToolTip(
             "Exclude files or folders by name pattern — e.g. *.tmp skips "
             "files, a folder name skips that folder and its contents"
         )
         add_pat.clicked.connect(self._add_pattern_row)
-        folder_row.addWidget(add)
-        folder_row.addWidget(add_excl)
-        folder_row.addWidget(add_pat)
-        folder_row.addStretch(1)
-        left.addLayout(folder_row)
+        self._folder_buttons = (add, add_excl, add_pat)
+        self._folder_button_grid = folder_buttons
+        self._layout_folder_buttons(wrapped=False)
+        left.addLayout(folder_buttons)
         # Library and next-scan scope belong with the folder list, not with
         # the last run: this is the row the selection is made in.
         self.db_status = QLabel()
@@ -10180,6 +10180,51 @@ class MainWindow(QMainWindow):
         self._update_scan_layout()
         self._update_review_layout()
 
+    def _folder_buttons_width(self, *, wrapped: bool) -> int:
+        widths = [button.minimumSizeHint().width() for button in self._folder_buttons]
+        spacing = self._folder_button_grid.horizontalSpacing()
+        if wrapped:
+            return max(widths[0] + spacing + widths[1], widths[2])
+        return sum(widths) + spacing * (len(widths) - 1)
+
+    def _layout_folder_buttons(self, *, wrapped: bool) -> None:
+        grid = self._folder_button_grid
+        add, add_excl, add_pat = self._folder_buttons
+        for button in self._folder_buttons:
+            grid.removeWidget(button)
+        if wrapped:
+            grid.addWidget(add, 0, 0)
+            grid.addWidget(add_excl, 0, 1)
+            grid.addWidget(add_pat, 1, 0, 1, 2, Qt.AlignmentFlag.AlignLeft)
+        else:
+            grid.addWidget(add, 0, 0)
+            grid.addWidget(add_excl, 0, 1)
+            grid.addWidget(add_pat, 0, 2)
+        for column in range(3):
+            grid.setColumnStretch(column, 0)
+        grid.setColumnStretch(3, 1)
+        self._folder_buttons_wrapped = wrapped
+
+    def _update_folder_button_wrap(self, compact: bool, home: QGridLayout, left: Card) -> None:
+        scroll = getattr(self, "_scan_scroll", None)
+        if scroll is None or not hasattr(self, "_folder_buttons"):
+            return
+        page = scroll.widget()
+        page_layout = page.layout() if page is not None else None
+        page_margins = page_layout.contentsMargins() if page_layout is not None else None
+        horizontal = page_margins.left() + page_margins.right() if page_margins is not None else 0
+        content_width = max(scroll.viewport().width() - horizontal, 0)
+        if compact:
+            card_width = content_width
+        else:
+            spacing = max(home.horizontalSpacing(), 0)
+            card_width = (content_width - spacing) * 3 // 5
+        body_margins = left.body.contentsMargins()
+        available = card_width - body_margins.left() - body_margins.right() - 2
+        wrapped = self._folder_buttons_width(wrapped=False) > available
+        if wrapped != getattr(self, "_folder_buttons_wrapped", False):
+            self._layout_folder_buttons(wrapped=wrapped)
+
     def _update_scan_layout(self) -> None:
         """Stack the Scan cards only when they cannot share one row."""
         home = getattr(self, "_scan_home", None)
@@ -10189,14 +10234,20 @@ class MainWindow(QMainWindow):
         if home is None or left is None or right is None or tab is None:
             return
         margins = home.contentsMargins()
+        left_min = left.minimumSizeHint().width()
+        if getattr(self, "_folder_buttons_wrapped", False):
+            left_min += self._folder_buttons_width(wrapped=False) - self._folder_buttons_width(
+                wrapped=True
+            )
         needed = (
-            left.minimumSizeHint().width()
+            left_min
             + right.minimumSizeHint().width()
             + max(home.horizontalSpacing(), 0)
             + margins.left()
             + margins.right()
         )
         compact = tab.width() < needed
+        self._update_folder_button_wrap(compact, home, left)
         if compact == getattr(self, "_scan_compact", None):
             return
         self._scan_compact = compact

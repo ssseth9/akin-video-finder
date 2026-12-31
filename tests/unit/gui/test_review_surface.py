@@ -113,6 +113,12 @@ def test_pair_header_says_the_sentence_and_hides_raw_diagnostics(review) -> None
     assert not any("dist 0.105" in t or "mode=" in t for t in texts)
 
 
+def test_compare_pairs_is_the_primary_action(review) -> None:
+    win, _repo, _ids = review
+    assert win._compare_button.text() == "Compare pairs"
+    assert win._compare_button.property("role") == "primary"
+
+
 def test_the_details_dialog_keeps_the_raw_values(review) -> None:
     win, _repo, _ids = review
     dialog = gui_app.PairDetailsDialog(win, win.all_pairs[0])

@@ -112,8 +112,7 @@ def test_discovery_finds_missing_sibling_in_same_folder(tmp_path: Path, monkeypa
         "_which_tool",
         lambda kind: str(ffmpeg) if kind == "ffmpeg" else None,
     )
-    monkeypatch.setattr(video_tools, "_path_entries", lambda: [])
-    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setattr(video_tools, "_candidate_directories", lambda: [])
 
     health = discover_video_tools(include_package_search=False)
 

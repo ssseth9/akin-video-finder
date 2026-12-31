@@ -80,7 +80,7 @@ akin-video-finder gui --config config.toml
 The app has four tabs: **Scan**, **Scan log**, **Results**, and **Tools**.
 
 1. Open the **Scan** tab.
-2. Add folders (drag & drop, browse, or **+ Add folder**). Hold `Alt` while dropping to exclude. You can also add exclude folders or patterns.
+2. Add folders (drag & drop, browse, or **Add scan folder**). Hold `Alt` while dropping to exclude. You can also use **Add exclude folder** or **Add exclude pattern**.
 3. Choose matching strictness:
    - **Only near-identical videos** - fewest results
    - **Similar copies** - balanced default
@@ -176,7 +176,7 @@ Close the app before hand-editing `config.toml`.
 - Short middle overlaps, mirrored, or heavily cropped videos may be missed
 - Very short overlapping segments can be missed
 - Related but non-duplicate clips (same series, consecutive shots) can appear - just mark them as a false positive
-- The app does not learn from hidden matches (use **Hide all matching…** for groups)
+- Hiding a match records your decision for this and future scans. It does not train or change matching scores. Use **Hide all matching…** to hide every pair in the current filter
 - First scan is deliberately thorough and therefore slower
 
 ## Troubleshooting
@@ -194,22 +194,7 @@ Everything runs locally. No account, no telemetry, offline-capable. Videos are o
 
 ## For developers
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and contribution rules. The public repository is a source snapshot.
-
-```powershell
-python -m pip install -e ".[dev]" -c constraints.txt
-python -m ruff check src tests tools
-python -m pytest
-```
-
-Build:
-
-```powershell
-.\build-exe.ps1
-iscc packaging\installer.iss
-```
-
-(Optional: place `ffmpeg.exe` + `ffprobe.exe` in `packaging\bin\` to bundle them.)
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks, and build steps. The public repository is a source snapshot.
 
 ## License
 
