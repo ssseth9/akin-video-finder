@@ -7,13 +7,20 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import (  # noqa: E402
     AppearanceConfig,
     Config,
     RootConfig,
+)
+from akin_video_finder.gui import (
+    main_window,  # noqa: E402
+    startup,  # noqa: E402
 )
 from akin_video_finder.gui.theme import token  # noqa: E402
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
@@ -53,7 +60,7 @@ def test_theme_change_rebuilds_in_place_and_keeps_view_state(tmp_path, qapp):
     old._apply_new_appearance(dark, False)
     qapp.processEvents()
 
-    replacement = gui_app._ACTIVE_WINDOW
+    replacement = main_window._ACTIVE_WINDOW
     assert replacement is not None
     assert replacement is not old
     assert replacement.isVisible()
@@ -73,6 +80,6 @@ def test_theme_change_rebuilds_in_place_and_keeps_view_state(tmp_path, qapp):
     replacement.sheet_loader.watchdog.stop()
     replacement.close()
     replacement.deleteLater()
-    gui_app._ACTIVE_WINDOW = None
-    gui_app._apply_appearance(qapp, cfg)
+    main_window._ACTIVE_WINDOW = None
+    startup._apply_appearance(qapp, cfg)
     repo.close()

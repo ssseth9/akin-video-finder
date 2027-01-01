@@ -6,7 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QtMsgType  # noqa: E402
 
-from akin_video_finder.gui.app import _is_quiet_qt_message  # noqa: E402
+from akin_video_finder.gui.startup import _is_quiet_qt_message  # noqa: E402
 
 
 def test_an_offscreen_capability_warning_is_dropped():

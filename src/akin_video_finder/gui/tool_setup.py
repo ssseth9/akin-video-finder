@@ -28,7 +28,44 @@ from akin_video_finder.infrastructure.video_tools import (
     winget_executable,
 )
 
-DOWNLOAD_URL = "https://www.gyan.dev/ffmpeg/builds/"
+DOWNLOAD_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+DOWNLOAD_FALLBACK_URL = "https://www.gyan.dev/ffmpeg/builds/"
+_WINGET_MISSING_HINT = "winget is not available. Use Locate FFmpeg… or Download FFmpeg."
+
+
+def open_ffmpeg_download() -> str | None:
+    """Open the direct FFmpeg ZIP, falling back to the build page if needed.
+
+    The fallback runs only when Windows or the browser refuses to open the
+    ZIP URL. A server-side error or an offline state stays in the browser.
+    Returns the URL that opened, or None when neither URL could open.
+    """
+    if QDesktopServices.openUrl(QUrl(DOWNLOAD_URL)):
+        return DOWNLOAD_URL
+    if QDesktopServices.openUrl(QUrl(DOWNLOAD_FALLBACK_URL)):
+        return DOWNLOAD_FALLBACK_URL
+    return None
+
+
+def ffmpeg_download_status(opened: str | None) -> tuple[str, bool]:
+    """Return the status message and error flag for ``open_ffmpeg_download``."""
+    if opened == DOWNLOAD_URL:
+        return (
+            "Opened the FFmpeg download in your browser. Unzip it, then click Locate FFmpeg….",
+            False,
+        )
+    if opened == DOWNLOAD_FALLBACK_URL:
+        return (
+            "Opened the FFmpeg build page in your browser. Download the release essentials "
+            "build, unzip it, then click Locate FFmpeg….",
+            False,
+        )
+    return (
+        "Could not open the FFmpeg download. Open "
+        + DOWNLOAD_FALLBACK_URL
+        + " in your browser, then click Locate FFmpeg….",
+        True,
+    )
 
 
 def locate_tool_pair(parent: QWidget) -> tuple[tuple[str, str] | None, str]:
@@ -116,7 +153,7 @@ class VideoToolSetupDialog(QDialog):
         explanation = WrappedLabel(
             "Previews, video details, and perceptual matching need FFmpeg and FFprobe. "
             "Install FFmpeg with winget, choose the folder that contains both binaries, "
-            "or use the download page."
+            "or download FFmpeg."
         )
         explanation.setFont(font_px(12, 400))
         explanation.setStyleSheet(f"color:{token('text_muted')}")
@@ -155,9 +192,9 @@ class VideoToolSetupDialog(QDialog):
         self.locate_button.clicked.connect(self._on_locate_clicked)
         actions.addWidget(self.locate_button)
 
-        self.download_button = QPushButton("Download page")
+        self.download_button = QPushButton("Download FFmpeg")
         apply_button_role(self.download_button, "secondary")
-        self.download_button.setAccessibleName("Open FFmpeg download page")
+        self.download_button.setAccessibleName("Download FFmpeg")
         self.download_button.clicked.connect(self._on_download_clicked)
         actions.addWidget(self.download_button)
 
@@ -210,6 +247,10 @@ class VideoToolSetupDialog(QDialog):
         color = token("danger") if error else token("text_muted")
         self._message_label.setStyleSheet(f"color:{color}")
 
+    def _fail(self, text: str) -> None:
+        self._set_message(text, error=True)
+        self._update_buttons()
+
     def _update_buttons(self) -> None:
         winget_present = winget_executable() is not None
         can_install = bool(winget_present and self._health.any_missing and not self._busy)
@@ -219,9 +260,7 @@ class VideoToolSetupDialog(QDialog):
             self.install_button.setToolTip("")
         elif not winget_present:
             self.install_button.setToolTip("winget is not available on this computer.")
-            self._hint_label.setText(
-                "winget is not available. Use Locate FFmpeg… or the download page."
-            )
+            self._hint_label.setText(_WINGET_MISSING_HINT)
         else:
             self.install_button.setToolTip(
                 "Install FFmpeg and FFprobe with winget (downloads the package)."
@@ -236,11 +275,7 @@ class VideoToolSetupDialog(QDialog):
         if self._busy:
             return
         if winget_executable() is None:
-            self._set_message(
-                "winget is not available. Use Locate FFmpeg… or the download page.",
-                error=True,
-            )
-            self._update_buttons()
+            self._fail(_WINGET_MISSING_HINT)
             return
         self._busy = True
         self._update_buttons()
@@ -262,27 +297,22 @@ class VideoToolSetupDialog(QDialog):
             text = " ".join(message.split())
             if len(text) > 500:
                 text = text[:497].rstrip() + "..."
-            self._set_message(text or "FFmpeg installation failed.", error=True)
-            self._update_buttons()
+            self._fail(text or "FFmpeg installation failed.")
             return
         found = discover_video_tools()
         ffmpeg_path = found.ffmpeg.resolved
         ffprobe_path = found.ffprobe.resolved
         if not (ffmpeg_path and ffprobe_path):
-            self._set_message(
+            self._fail(
                 "winget finished, but FFmpeg and FFprobe were not found in the usual "
-                "locations. Use Locate FFmpeg… or the download page.",
-                error=True,
+                "locations. Use Locate FFmpeg… or Download FFmpeg."
             )
-            self._update_buttons()
             return
         if not (validate_tool(ffmpeg_path, "ffmpeg") and validate_tool(ffprobe_path, "ffprobe")):
-            self._set_message(
+            self._fail(
                 "FFmpeg was installed, but the new binaries did not run. Use Locate "
-                "FFmpeg… or the download page.",
-                error=True,
+                "FFmpeg… or Download FFmpeg."
             )
-            self._update_buttons()
             return
         self._set_message("FFmpeg is ready.")
         self._update_buttons()
@@ -300,29 +330,31 @@ class VideoToolSetupDialog(QDialog):
         self.paths_applied.emit(ffmpeg_path, ffprobe_path)
 
     def _on_download_clicked(self) -> None:
-        QDesktopServices.openUrl(QUrl(DOWNLOAD_URL))
-        self._set_message(
-            "Opened the FFmpeg download page in your browser. Unzip the download, "
-            "then click Locate FFmpeg…."
-        )
+        message, is_error = ffmpeg_download_status(open_ffmpeg_download())
+        if is_error:
+            self._fail(message)
+        else:
+            self._set_message(message)
+
+    def _begin_cancel_install(self) -> bool:
+        """Cancel a running install and keep the dialog alive until it ends."""
+        if not (self._busy and self._install_thread is not None):
+            return False
+        self._close_after_install = True
+        self._install_thread.cancel()
+        self.close_button.setEnabled(False)
+        self._set_message("Cancelling the FFmpeg installation…")
+        return True
 
     def _on_close_clicked(self) -> None:
-        if self._busy and self._install_thread is not None:
-            self._close_after_install = True
-            self._install_thread.cancel()
-            self.close_button.setEnabled(False)
-            self._set_message("Cancelling the FFmpeg installation…")
+        if self._begin_cancel_install():
             return
         self.reject()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self._busy and self._install_thread is not None:
+        if self._begin_cancel_install():
             # Never destroy a QThread that is still running. Cancel and keep
             # the dialog alive until the result signal arrives.
-            self._close_after_install = True
-            self._install_thread.cancel()
-            self.close_button.setEnabled(False)
-            self._set_message("Cancelling the FFmpeg installation…")
             event.ignore()
             return
         super().closeEvent(event)

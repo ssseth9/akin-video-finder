@@ -27,7 +27,14 @@ from PySide6.QtWidgets import (
 )
 
 from akin_video_finder.gui.icons import icon as _icon
-from akin_video_finder.gui.theme import TYPE, badge_style, button_style, font_px, token
+from akin_video_finder.gui.theme import (
+    TYPE,
+    apply_button_role,
+    badge_style,
+    button_style,
+    font_px,
+    token,
+)
 
 
 class Card(QFrame):
@@ -263,7 +270,7 @@ class EmptyState(QWidget):
         self.title_label.setStyleSheet(f"color:{token('text')}")
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.title_label)
-        self.body_label = QLabel(body)
+        self.body_label = WrappedLabel(body)
         self.body_label.setFont(font_px(TYPE["body"], 400))
         self.body_label.setStyleSheet(f"color:{token('text_muted')}")
         self.body_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -276,8 +283,6 @@ class EmptyState(QWidget):
 
     def add_action(self, text: str, role: str, callback: Callable[[], None]) -> QPushButton:
         """Add an action button and return it."""
-        from akin_video_finder.gui.theme import apply_button_role
-
         button = QPushButton(text)
         apply_button_role(button, role)
         button.clicked.connect(callback)

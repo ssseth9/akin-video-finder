@@ -26,18 +26,6 @@ class FFprobeError(Exception):
     pass
 
 
-class FFprobeTimeoutError(FFprobeError):
-    """Raised when FFprobe times out."""
-
-    pass
-
-
-class FFprobeExecutionError(FFprobeError):
-    """Raised when FFprobe execution fails."""
-
-    pass
-
-
 class FFprobeParseError(FFprobeError):
     """Raised when FFprobe output cannot be parsed."""
 
@@ -45,6 +33,17 @@ class FFprobeParseError(FFprobeError):
 
 
 PROBE_ALGORITHM_VERSION = "1.0"
+
+
+def _no_video_result(stderr: str, exit_code: int) -> ProbeResult:
+    return ProbeResult(
+        status=ProbeStatus.NO_VIDEO_STREAM,
+        error_category="no_video_stream",
+        error_message="File has no video stream",
+        stderr=stderr,
+        exit_code=exit_code,
+        algorithm_version=PROBE_ALGORITHM_VERSION,
+    )
 
 
 def _to_float(value: Any) -> float | None:
@@ -232,8 +231,6 @@ def probe_file(
 
     Raises:
         ScanInterruptedError: If a pause or cancel killed the probe.
-        FFprobeTimeoutError: If FFprobe times out.
-        FFprobeExecutionError: If FFprobe execution fails.
     """
     args = [
         ffprobe_path,
@@ -330,14 +327,7 @@ def probe_file(
                 "no video stream" in stderr_text.lower()
                 or "could not find codec parameters" in stderr_text.lower()
             ):
-                return ProbeResult(
-                    status=ProbeStatus.NO_VIDEO_STREAM,
-                    error_category="no_video_stream",
-                    error_message="File has no video stream",
-                    stderr=stderr_text,
-                    exit_code=exit_code,
-                    algorithm_version=PROBE_ALGORITHM_VERSION,
-                )
+                return _no_video_result(stderr_text, exit_code)
 
             return ProbeResult(
                 status=ProbeStatus.FAILED,
@@ -353,14 +343,7 @@ def probe_file(
             metadata = parse_ffprobe_output(stdout.decode("utf-8"))
 
             if not metadata.has_video:
-                return ProbeResult(
-                    status=ProbeStatus.NO_VIDEO_STREAM,
-                    error_category="no_video_stream",
-                    error_message="File has no video stream",
-                    stderr=stderr_text,
-                    exit_code=exit_code,
-                    algorithm_version=PROBE_ALGORITHM_VERSION,
-                )
+                return _no_video_result(stderr_text, exit_code)
 
             return ProbeResult(
                 status=ProbeStatus.SUCCESS,
@@ -378,16 +361,6 @@ def probe_file(
                 exit_code=exit_code,
                 algorithm_version=PROBE_ALGORITHM_VERSION,
             )
-
-    except subprocess.TimeoutExpired:
-        _kill_process_tree(process)
-
-        return ProbeResult(
-            status=ProbeStatus.TIMEOUT,
-            error_category="timeout",
-            error_message=f"FFprobe timed out after {timeout_seconds} seconds",
-            algorithm_version=PROBE_ALGORITHM_VERSION,
-        )
 
     except FileNotFoundError:
         return ProbeResult(

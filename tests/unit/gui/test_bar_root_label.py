@@ -14,11 +14,17 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
 from akin_video_finder.core.models import ProgressEvent  # noqa: E402
+from akin_video_finder.gui import (
+    scan_log,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 ROOT = "P:/_portable/_AI/vids"
@@ -112,11 +118,11 @@ class TestDiscoveryRoot:
 class TestBarMessage:
     def test_a_message_without_the_root_is_returned_whole(self):
         text = "Processed 6,449 files (0 unchanged)"
-        assert gui_app._bar_message(text, ROOT) == text
+        assert scan_log._bar_message(text, ROOT) == text
 
     def test_the_root_is_folded_to_its_last_folder(self):
-        assert gui_app._bar_message(f"Scanning root: {ROOT}", ROOT) == "Scanning root: vids"
+        assert scan_log._bar_message(f"Scanning root: {ROOT}", ROOT) == "Scanning root: vids"
 
     def test_a_root_without_parents_is_left_alone(self):
         # Path("vids").name is "vids": a rewrite would print the same text
-        assert gui_app._bar_message("Scanning root: vids", "vids") == "Scanning root: vids"
+        assert scan_log._bar_message("Scanning root: vids", "vids") == "Scanning root: vids"

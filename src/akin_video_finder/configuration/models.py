@@ -212,6 +212,11 @@ class AppearanceConfig:
             raise ValueError("appearance.scale must be between 0.75 and 2.0")
 
 
+def _require_unit_interval(name: str, value: float) -> None:
+    if not 0 < value <= 1:
+        raise ValueError(f"{name} must be in (0, 1]")
+
+
 @dataclass
 class Config:
     """Main application configuration."""
@@ -328,14 +333,12 @@ class Config:
         if self.matching.target_frame_interval_seconds <= 0:
             raise ValueError("target_frame_interval_seconds must be positive")
 
-        if not 0 < self.matching.frame_match_max_distance <= 1:
-            raise ValueError("frame_match_max_distance must be in (0, 1]")
+        _require_unit_interval("frame_match_max_distance", self.matching.frame_match_max_distance)
 
         if not 0 <= self.matching.possible_threshold <= self.matching.very_likely_threshold <= 1:
             raise ValueError("Thresholds must satisfy 0 <= possible <= very_likely <= 1")
 
-        if not 0 < self.matching.very_likely_mean_distance <= 1:
-            raise ValueError("very_likely_mean_distance must be in (0, 1]")
+        _require_unit_interval("very_likely_mean_distance", self.matching.very_likely_mean_distance)
 
         if self.matching.possible_min_matched_frames < 1:
             raise ValueError("possible_min_matched_frames must be at least 1")
@@ -372,17 +375,13 @@ class Config:
         if self.keeper.length_penalty_per_percent < 0:
             raise ValueError("keeper.length_penalty_per_percent cannot be negative")
 
-        if not 0 < self.matching.trim_short_coverage_min <= 1:
-            raise ValueError("trim_short_coverage_min must be in (0, 1]")
-
-        if not 0 < self.matching.trim_long_coverage_min <= 1:
-            raise ValueError("trim_long_coverage_min must be in (0, 1]")
-
-        if not 0 < self.reporting.review_min_duration_ratio <= 1:
-            raise ValueError("reporting.review_min_duration_ratio must be in (0, 1]")
-
-        if not 0 < self.matching.min_duration_ratio <= 1:
-            raise ValueError("matching.min_duration_ratio must be in (0, 1]")
+        for name, value in (
+            ("trim_short_coverage_min", self.matching.trim_short_coverage_min),
+            ("trim_long_coverage_min", self.matching.trim_long_coverage_min),
+            ("reporting.review_min_duration_ratio", self.reporting.review_min_duration_ratio),
+            ("matching.min_duration_ratio", self.matching.min_duration_ratio),
+        ):
+            _require_unit_interval(name, value)
 
 
 class ConfigValidationError(Exception):

@@ -15,11 +15,21 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
 from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    cards,  # noqa: E402
+    compare_dialog,  # noqa: E402
+    sheet_loader,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 LONG_PATH = (
@@ -37,7 +47,7 @@ def qapp():
 
 @pytest.fixture()
 def path_label(qapp):
-    label = gui_app.PathLabel(LONG_PATH)
+    label = cards.PathLabel(LONG_PATH)
     label.show()
     qapp.processEvents()
     yield label
@@ -53,13 +63,13 @@ def _settle(qapp, label, width):
 
 class TestPathRoot:
     def test_drive_keeps_its_separator(self):
-        assert gui_app._path_root("E:\\Videos\\clip.mp4") == "E:\\"
+        assert cards._path_root("E:\\Videos\\clip.mp4") == "E:\\"
 
     def test_unc_share_is_the_root(self):
-        assert gui_app._path_root("\\\\nas\\media\\shows\\S01E02.mkv") == "\\\\nas\\media\\"
+        assert cards._path_root("\\\\nas\\media\\shows\\S01E02.mkv") == "\\\\nas\\media\\"
 
     def test_posix_root_is_a_bare_separator(self):
-        assert gui_app._path_root("/home/x/clip.mp4") == "/"
+        assert cards._path_root("/home/x/clip.mp4") == "/"
 
 
 class TestPathLabel:
@@ -102,12 +112,12 @@ class TestThePathRowOpensExplorer:
     """
 
     def test_the_row_uses_the_link_cursor(self, qapp):
-        label = gui_app.ClickablePathLabel(LONG_PATH)
+        label = cards.ClickablePathLabel(LONG_PATH)
         assert label.cursor().shape() == Qt.CursorShape.PointingHandCursor
         label.deleteLater()
 
     def test_a_press_emits_clicked(self, qapp):
-        label = gui_app.ClickablePathLabel(LONG_PATH)
+        label = cards.ClickablePathLabel(LONG_PATH)
         seen = []
         label.clicked.connect(lambda: seen.append(True))
 
@@ -117,7 +127,7 @@ class TestThePathRowOpensExplorer:
         label.deleteLater()
 
     def test_both_rows_look_clickable(self, window, qapp):
-        dialog = gui_app.CompareDialog(window)
+        dialog = compare_dialog.CompareDialog(window)
         try:
             dialog.show()
             deadline = time.monotonic() + 0.5
@@ -138,11 +148,11 @@ class TestThePathRowOpensExplorer:
         video.write_bytes(b"x")
         calls: list[tuple[object, ...]] = []
 
-        monkeypatch.setattr(gui_app.subprocess, "Popen", lambda *a, **kw: calls.append(a))
-        monkeypatch.setattr(gui_app.sys, "platform", "win32")
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: calls.append(a))
+        monkeypatch.setattr(sys, "platform", "win32")
         card = SimpleNamespace(file_row={"original_path": str(video)})
 
-        gui_app.FileCard._reveal_file(card)
+        cards.FileCard._reveal_file(card)
 
         # One hand-built line: the switch and the quoted path are a single
         # token. The argv form quotes the switch too, and explorer answers
@@ -155,16 +165,16 @@ class TestThePathRowOpensExplorer:
         gone = tmp_path / "gone.mp4"
         calls: list[tuple[object, ...]] = []
 
-        monkeypatch.setattr(gui_app.subprocess, "Popen", lambda *a, **kw: calls.append(a))
-        monkeypatch.setattr(gui_app.sys, "platform", "win32")
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: calls.append(a))
+        monkeypatch.setattr(sys, "platform", "win32")
         card = SimpleNamespace(file_row={"original_path": str(gone)})
 
-        gui_app.FileCard._reveal_file(card)
+        cards.FileCard._reveal_file(card)
 
         assert calls == [(["explorer", str(tmp_path)],)]
 
     def test_missing_separator_falls_back_to_middle_elision(self, qapp):
-        label = gui_app.PathLabel("a-very-long-name-without-any-folders-at-all.mp4")
+        label = cards.PathLabel("a-very-long-name-without-any-folders-at-all.mp4")
         label.show()
         try:
             text = _settle(qapp, label, 120)
@@ -178,7 +188,7 @@ class TestThePathRowOpensExplorer:
 @pytest.fixture()
 def window(tmp_path, qapp, monkeypatch):
     """A MainWindow over one pair whose paths differ wildly in length."""
-    monkeypatch.setattr(gui_app, "generate_contact_sheet", lambda *a, **k: False)
+    monkeypatch.setattr(sheet_loader, "generate_contact_sheet", lambda *a, **k: False)
 
     cfg = Config(roots=[RootConfig(path=str(tmp_path))])
     cfg = replace(cfg, reporting=replace(cfg.reporting, output_directory=str(tmp_path / "r")))
@@ -204,7 +214,7 @@ def window(tmp_path, qapp, monkeypatch):
 
 
 def test_both_cards_use_one_elided_row(window, qapp):
-    dialog = gui_app.CompareDialog(window)
+    dialog = compare_dialog.CompareDialog(window)
     try:
         dialog.show()
         deadline = time.monotonic() + 0.5
@@ -213,7 +223,7 @@ def test_both_cards_use_one_elided_row(window, qapp):
             time.sleep(0.02)
 
         labels = [card.path_label for card in dialog._dialog_cards]
-        assert all(isinstance(label, gui_app.PathLabel) for label in labels)
+        assert all(isinstance(label, cards.PathLabel) for label in labels)
         assert all(not label.wordWrap() for label in labels)
         # The long path is elided; the short one has room to show as it is
         assert labels[0].toolTip() == LONG_PATH

@@ -62,6 +62,63 @@ class DatabaseRepository:
         """Context manager exit."""
         self.close()
 
+    def _insert_row(self, table: str, columns: tuple[str, ...], values: tuple[Any, ...]) -> int:
+        placeholders = ", ".join("?" for _ in columns)
+        cursor = self.conn.execute(
+            f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({placeholders})",
+            values,
+        )
+        row_id = cursor.lastrowid
+        if row_id is None:
+            raise RuntimeError(f"Failed to insert into {table}")
+        return int(row_id)
+
+    def _replace_row(self, table: str, columns: tuple[str, ...], values: tuple[Any, ...]) -> int:
+        placeholders = ", ".join("?" for _ in columns)
+        cursor = self.conn.execute(
+            f"INSERT OR REPLACE INTO {table} ({', '.join(columns)}) VALUES ({placeholders})",
+            values,
+        )
+        row_id = cursor.lastrowid
+        if row_id is None:
+            raise RuntimeError(f"Failed to insert into {table}")
+        return int(row_id)
+
+    def _fetch_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        row = self.conn.execute(sql, params).fetchone()
+        return dict(row) if row else None
+
+    def _fetch_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
+
+    def _rows_in_chunks(
+        self, sql_template: str, values: Iterable[Any], size: int = 400
+    ) -> list[Any]:
+        items = list(values)
+        rows: list[Any] = []
+        for start in range(0, len(items), size):
+            chunk = items[start : start + size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows.extend(
+                self.conn.execute(
+                    sql_template.format(placeholders=placeholders),
+                    chunk,
+                ).fetchall()
+            )
+        return rows
+
+    def _execute_in_chunks(self, sql_template: str, values: Iterable[Any], size: int) -> int:
+        items = list(values)
+        total = 0
+        for start in range(0, len(items), size):
+            chunk = items[start : start + size]
+            placeholders = ",".join("?" for _ in chunk)
+            total += self.conn.execute(
+                sql_template.format(placeholders=placeholders),
+                chunk,
+            ).rowcount
+        return total
+
     # Root operations
 
     def get_or_create_root(self, original_path: str, normalized_path_key: str) -> int:
@@ -74,50 +131,19 @@ class DatabaseRepository:
         Returns:
             Root ID.
         """
-        cursor = self.conn.execute(
-            """
-            SELECT id FROM configured_roots WHERE normalized_path_key = ?
-            """,
+        row = self._fetch_one(
+            "SELECT id FROM configured_roots WHERE normalized_path_key = ?",
             (normalized_path_key,),
         )
-        row = cursor.fetchone()
-
         if row:
-            return int(row[0])
+            return int(row["id"])
 
         now = datetime.now(UTC).isoformat()
-        cursor = self.conn.execute(
-            """
-            INSERT INTO configured_roots
-            (original_path, normalized_path_key, created_at, updated_at)
-            VALUES (?, ?, ?, ?)
-            """,
+        return self._insert_row(
+            "configured_roots",
+            ("original_path", "normalized_path_key", "created_at", "updated_at"),
             (original_path, normalized_path_key, now, now),
         )
-        lastrowid = cursor.lastrowid
-        if lastrowid is None:
-            raise RuntimeError("Failed to create configured root record")
-        return lastrowid
-
-    def get_root_by_normalized_key(self, normalized_path_key: str) -> dict[str, Any] | None:
-        """Get a root by its normalized path key.
-
-        Args:
-            normalized_path_key: Normalized path key.
-
-        Returns:
-            Root dict or None if not found.
-        """
-        cursor = self.conn.execute(
-            """
-            SELECT id, original_path, normalized_path_key, created_at, updated_at
-            FROM configured_roots
-            WHERE normalized_path_key = ?
-            """,
-            (normalized_path_key,),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
 
     def get_all_roots(self) -> list[dict[str, Any]]:
         """Get all configured roots.
@@ -125,14 +151,13 @@ class DatabaseRepository:
         Returns:
             List of root dicts.
         """
-        cursor = self.conn.execute(
+        return self._fetch_all(
             """
             SELECT id, original_path, normalized_path_key, created_at, updated_at
             FROM configured_roots
             ORDER BY original_path
             """
         )
-        return [dict(row) for row in cursor.fetchall()]
 
     def get_file_count(self) -> int:
         """Total files in the database across all roots."""
@@ -164,18 +189,11 @@ class DatabaseRepository:
             Scan ID.
         """
         now = datetime.now(UTC).isoformat()
-        cursor = self.conn.execute(
-            """
-            INSERT INTO scan_runs (
-                start_time, status, application_version, config_fingerprint
-            )
-            VALUES (?, ?, ?, ?)
-            """,
+        return self._insert_row(
+            "scan_runs",
+            ("start_time", "status", "application_version", "config_fingerprint"),
             (now, ScanStatus.RUNNING.value, application_version, config_fingerprint),
         )
-        result = cursor.lastrowid
-        assert result is not None
-        return result
 
     def update_scan_status(
         self,
@@ -237,14 +255,7 @@ class DatabaseRepository:
         Returns:
             Scan dict or None if not found.
         """
-        cursor = self.conn.execute(
-            """
-            SELECT * FROM scan_runs WHERE id = ?
-            """,
-            (scan_id,),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM scan_runs WHERE id = ?", (scan_id,))
 
     def get_latest_scan(self) -> dict[str, Any] | None:
         """Get the most recent scan.
@@ -252,15 +263,13 @@ class DatabaseRepository:
         Returns:
             Scan dict or None if no scans exist.
         """
-        cursor = self.conn.execute(
+        return self._fetch_one(
             """
             SELECT * FROM scan_runs
             ORDER BY start_time DESC
             LIMIT 1
             """
         )
-        row = cursor.fetchone()
-        return dict(row) if row else None
 
     # Root scan state operations
 
@@ -281,16 +290,11 @@ class DatabaseRepository:
             Root scan state ID.
         """
         now = datetime.now(UTC).isoformat()
-        cursor = self.conn.execute(
-            """
-            INSERT INTO root_scan_states (scan_id, root_id, availability, start_time)
-            VALUES (?, ?, ?, ?)
-            """,
+        return self._insert_row(
+            "root_scan_states",
+            ("scan_id", "root_id", "availability", "start_time"),
             (scan_id, root_id, availability.value, now),
         )
-        result = cursor.lastrowid
-        assert result is not None
-        return result
 
     def update_root_scan_state(
         self,
@@ -330,15 +334,13 @@ class DatabaseRepository:
         Returns:
             Root scan state dict or None if not found.
         """
-        cursor = self.conn.execute(
+        return self._fetch_one(
             """
             SELECT * FROM root_scan_states
             WHERE scan_id = ? AND root_id = ?
             """,
             (scan_id, root_id),
         )
-        row = cursor.fetchone()
-        return dict(row) if row else None
 
     def get_scanned_root_ids(self, scan_id: int) -> set[int]:
         """Root IDs that were reachable in a given scan.
@@ -367,15 +369,13 @@ class DatabaseRepository:
         Returns:
             File dict or None if not found.
         """
-        cursor = self.conn.execute(
+        return self._fetch_one(
             """
             SELECT * FROM files
             WHERE root_id = ? AND normalized_path_key = ?
             """,
             (root_id, normalized_path_key),
         )
-        row = cursor.fetchone()
-        return dict(row) if row else None
 
     def create_file(
         self,
@@ -408,16 +408,24 @@ class DatabaseRepository:
             File ID.
         """
         now = datetime.now(UTC).isoformat()
-        cursor = self.conn.execute(
-            """
-            INSERT INTO files (
-                root_id, original_path, normalized_path_key, file_name, extension,
-                size, mtime_ns, presence, is_symlink, link_target,
-                first_seen_scan_id, last_seen_scan_id,
-                created_at, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        return self._insert_row(
+            "files",
+            (
+                "root_id",
+                "original_path",
+                "normalized_path_key",
+                "file_name",
+                "extension",
+                "size",
+                "mtime_ns",
+                "presence",
+                "is_symlink",
+                "link_target",
+                "first_seen_scan_id",
+                "last_seen_scan_id",
+                "created_at",
+                "updated_at",
+            ),
             (
                 root_id,
                 original_path,
@@ -435,9 +443,6 @@ class DatabaseRepository:
                 now,
             ),
         )
-        result = cursor.lastrowid
-        assert result is not None
-        return result
 
     def update_file(
         self,
@@ -516,13 +521,7 @@ class DatabaseRepository:
         Returns:
             List of file dicts.
         """
-        cursor = self.conn.execute(
-            """
-            SELECT * FROM files WHERE root_id = ?
-            """,
-            (root_id,),
-        )
-        return [dict(row) for row in cursor.fetchall()]
+        return self._fetch_all("SELECT * FROM files WHERE root_id = ?", (root_id,))
 
     # Probe metadata operations
 
@@ -540,31 +539,15 @@ class DatabaseRepository:
         Returns:
             Probe metadata dict or None if not found.
         """
-        cursor = self.conn.execute(
-            """
-            SELECT * FROM probe_metadata WHERE file_id = ?
-            """,
-            (file_id,),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM probe_metadata WHERE file_id = ?", (file_id,))
 
     def get_probe_metadata_many(self, file_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
         """Load cached probe rows for a page of files in one query."""
-        ids = list(file_ids)
-        if not ids:
-            return {}
-        rows: dict[int, dict[str, Any]] = {}
-        # Chunked to stay inside SQLite's default parameter limit.
-        for start in range(0, len(ids), 400):
-            chunk = ids[start : start + 400]
-            placeholders = ",".join("?" for _ in chunk)
-            cursor = self.conn.execute(
-                f"SELECT * FROM probe_metadata WHERE file_id IN ({placeholders})",
-                chunk,
-            )
-            rows.update({int(row["file_id"]): dict(row) for row in cursor.fetchall()})
-        return rows
+        rows = self._rows_in_chunks(
+            "SELECT * FROM probe_metadata WHERE file_id IN ({placeholders})",
+            file_ids,
+        )
+        return {int(row["file_id"]): dict(row) for row in rows}
 
     def delete_probe_metadata(self, file_id: int) -> None:
         """Drop a file's cached probe so the next scan retries it."""
@@ -629,19 +612,35 @@ class DatabaseRepository:
             Probe metadata ID.
         """
         now = datetime.now(UTC).isoformat()
-        cursor = self.conn.execute(
-            """
-            INSERT INTO probe_metadata (
-                file_id, status, algorithm_version, probed_at,
-                error_category, error_message, stderr, exit_code,
-                container_format_name, container_format_long_name, container_duration,
-                container_size, container_bitrate, container_start_time,
-                has_video, video_stream_count, audio_stream_count, subtitle_stream_count,
-                primary_video_codec, primary_video_width, primary_video_height, primary_video_fps,
-                primary_audio_codec, primary_audio_sample_rate, primary_audio_channels
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        return self._insert_row(
+            "probe_metadata",
+            (
+                "file_id",
+                "status",
+                "algorithm_version",
+                "probed_at",
+                "error_category",
+                "error_message",
+                "stderr",
+                "exit_code",
+                "container_format_name",
+                "container_format_long_name",
+                "container_duration",
+                "container_size",
+                "container_bitrate",
+                "container_start_time",
+                "has_video",
+                "video_stream_count",
+                "audio_stream_count",
+                "subtitle_stream_count",
+                "primary_video_codec",
+                "primary_video_width",
+                "primary_video_height",
+                "primary_video_fps",
+                "primary_audio_codec",
+                "primary_audio_sample_rate",
+                "primary_audio_channels",
+            ),
             (
                 file_id,
                 status.value,
@@ -670,9 +669,6 @@ class DatabaseRepository:
                 primary_audio_channels,
             ),
         )
-        result = cursor.lastrowid
-        assert result is not None
-        return result
 
     def update_probe_metadata(
         self,
@@ -794,13 +790,9 @@ class DatabaseRepository:
         Returns:
             List of file dicts.
         """
-        cursor = self.conn.execute(
-            """
-            SELECT * FROM files WHERE presence = ?
-            """,
-            (FilePresence.PRESENT.value,),
+        return self._fetch_all(
+            "SELECT * FROM files WHERE presence = ?", (FilePresence.PRESENT.value,)
         )
-        return [dict(row) for row in cursor.fetchall()]
 
     def get_inventory_files(self) -> list[dict[str, Any]]:
         """Get every file row together with the path of the root it came from.
@@ -809,7 +801,7 @@ class DatabaseRepository:
             List of dicts with ``id``, ``root_id``, ``root_path``,
             ``original_path`` and ``presence``.
         """
-        cursor = self.conn.execute(
+        return self._fetch_all(
             """
             SELECT f.id,
                    f.root_id,
@@ -820,7 +812,6 @@ class DatabaseRepository:
             JOIN configured_roots r ON r.id = f.root_id
             """
         )
-        return [dict(row) for row in cursor.fetchall()]
 
     def get_file_ids_with_actions(self) -> set[int]:
         """Get the ids of files a quarantine or delete action refers to.
@@ -840,16 +831,9 @@ class DatabaseRepository:
         Returns:
             Number of rows deleted.
         """
-        ids = list(file_ids)
-        deleted = 0
-        for start in range(0, len(ids), _DELETE_CHUNK):
-            chunk = ids[start : start + _DELETE_CHUNK]
-            placeholders = ",".join("?" for _ in chunk)
-            cursor = self.conn.execute(
-                f"DELETE FROM files WHERE id IN ({placeholders})",
-                chunk,
-            )
-            deleted += cursor.rowcount
+        deleted = self._execute_in_chunks(
+            "DELETE FROM files WHERE id IN ({placeholders})", file_ids, _DELETE_CHUNK
+        )
         self.commit()
         return deleted
 
@@ -864,14 +848,7 @@ class DatabaseRepository:
         Returns:
             Hash record dict or None if not found.
         """
-        cursor = self.conn.execute(
-            """
-            SELECT * FROM exact_hashes WHERE file_id = ?
-            """,
-            (file_id,),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM exact_hashes WHERE file_id = ?", (file_id,))
 
     def upsert_exact_hash(
         self,
@@ -891,13 +868,9 @@ class DatabaseRepository:
             algorithm_version: Hash algorithm version.
         """
         now = datetime.now(UTC).isoformat()
-        self.conn.execute(
-            """
-            INSERT OR REPLACE INTO exact_hashes (
-                file_id, sha256, file_size, mtime_ns, algorithm_version, computed_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
+        self._replace_row(
+            "exact_hashes",
+            ("file_id", "sha256", "file_size", "mtime_ns", "algorithm_version", "computed_at"),
             (file_id, sha256, file_size, mtime_ns, algorithm_version, now),
         )
 
@@ -912,14 +885,7 @@ class DatabaseRepository:
         Returns:
             Fingerprint record dict or None if not found.
         """
-        cursor = self.conn.execute(
-            """
-            SELECT * FROM visual_fingerprints WHERE file_id = ?
-            """,
-            (file_id,),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM visual_fingerprints WHERE file_id = ?", (file_id,))
 
     def upsert_fingerprint(
         self,
@@ -942,14 +908,18 @@ class DatabaseRepository:
         """
         now = datetime.now(UTC).isoformat()
         frame_count = len(json.loads(timestamps))
-        self.conn.execute(
-            """
-            INSERT OR REPLACE INTO visual_fingerprints (
-                file_id, algorithm_version, frame_count, timestamps,
-                frames, file_size, mtime_ns, computed_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        self._replace_row(
+            "visual_fingerprints",
+            (
+                "file_id",
+                "algorithm_version",
+                "frame_count",
+                "timestamps",
+                "frames",
+                "file_size",
+                "mtime_ns",
+                "computed_at",
+            ),
             (
                 file_id,
                 algorithm_version,
@@ -966,14 +936,7 @@ class DatabaseRepository:
 
     def get_audio_fingerprint(self, file_id: int) -> dict[str, Any] | None:
         """Get the cached audio fingerprint for a file."""
-        cursor = self.conn.execute(
-            """
-            SELECT * FROM audio_fingerprints WHERE file_id = ?
-            """,
-            (file_id,),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM audio_fingerprints WHERE file_id = ?", (file_id,))
 
     def upsert_audio_fingerprint(
         self,
@@ -997,14 +960,18 @@ class DatabaseRepository:
             mtime_ns: Modification time at extraction time.
         """
         now = datetime.now(UTC).isoformat()
-        self.conn.execute(
-            """
-            INSERT OR REPLACE INTO audio_fingerprints (
-                file_id, algorithm_version, window_count, bands,
-                signature, file_size, mtime_ns, computed_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        self._replace_row(
+            "audio_fingerprints",
+            (
+                "file_id",
+                "algorithm_version",
+                "window_count",
+                "bands",
+                "signature",
+                "file_size",
+                "mtime_ns",
+                "computed_at",
+            ),
             (
                 file_id,
                 algorithm_version,
@@ -1021,14 +988,7 @@ class DatabaseRepository:
 
     def get_signature(self, file_id: int) -> dict[str, Any] | None:
         """Get the cached content signature for a file."""
-        cursor = self.conn.execute(
-            """
-            SELECT * FROM content_signatures WHERE file_id = ?
-            """,
-            (file_id,),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM content_signatures WHERE file_id = ?", (file_id,))
 
     def upsert_signature(
         self,
@@ -1043,14 +1003,20 @@ class DatabaseRepository:
         """Insert or replace a cached content signature."""
         now = datetime.now(UTC).isoformat()
         frame_count = len(json.loads(timestamps))
-        self.conn.execute(
-            """
-            INSERT OR REPLACE INTO content_signatures (
-                file_id, algorithm_version, frame_count, timestamps,
-                frames, hashes, content_key, file_size, mtime_ns, computed_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        self._replace_row(
+            "content_signatures",
+            (
+                "file_id",
+                "algorithm_version",
+                "frame_count",
+                "timestamps",
+                "frames",
+                "hashes",
+                "content_key",
+                "file_size",
+                "mtime_ns",
+                "computed_at",
+            ),
             (
                 file_id,
                 algorithm_version,
@@ -1067,9 +1033,7 @@ class DatabaseRepository:
 
     def get_head_bag(self, file_id: int) -> dict[str, Any] | None:
         """Get the cached head-window hashes for a file."""
-        cursor = self.conn.execute("SELECT * FROM head_bags WHERE file_id = ?", (file_id,))
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM head_bags WHERE file_id = ?", (file_id,))
 
     def upsert_head_bag(
         self,
@@ -1082,14 +1046,18 @@ class DatabaseRepository:
     ) -> None:
         """Insert or replace a cached head-window hash bag."""
         now = datetime.now(UTC).isoformat()
-        self.conn.execute(
-            """
-            INSERT OR REPLACE INTO head_bags (
-                file_id, algorithm_version, window_seconds, frame_count,
-                hashes, file_size, mtime_ns, computed_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        self._replace_row(
+            "head_bags",
+            (
+                "file_id",
+                "algorithm_version",
+                "window_seconds",
+                "frame_count",
+                "hashes",
+                "file_size",
+                "mtime_ns",
+                "computed_at",
+            ),
             (
                 file_id,
                 algorithm_version,
@@ -1158,14 +1126,19 @@ class DatabaseRepository:
         again.
         """
         now = datetime.now(UTC).isoformat()
-        self.conn.execute(
-            """
-            INSERT OR REPLACE INTO offset_probe_verdicts (
-                file_a_id, file_b_id, algorithm_version,
-                size_a, mtime_a, size_b, mtime_b, evidence, probed_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        self._replace_row(
+            "offset_probe_verdicts",
+            (
+                "file_a_id",
+                "file_b_id",
+                "algorithm_version",
+                "size_a",
+                "mtime_a",
+                "size_b",
+                "mtime_b",
+                "evidence",
+                "probed_at",
+            ),
             (
                 file_a_id,
                 file_b_id,
@@ -1215,38 +1188,22 @@ class DatabaseRepository:
             Mapping of file ID to content key. Files that have no signature
             yet are absent rather than given a placeholder.
         """
-        keys: dict[int, str] = {}
-        ids = list(file_ids)
-        # Chunked to stay inside SQLite's default parameter limit
-        for start in range(0, len(ids), 400):
-            chunk = ids[start : start + 400]
-            placeholders = ", ".join("?" * len(chunk))
-            cursor = self.conn.execute(
-                f"""
-                SELECT file_id, content_key FROM content_signatures
-                WHERE content_key IS NOT NULL AND file_id IN ({placeholders})
-                """,
-                chunk,
-            )
-            keys.update({row[0]: row[1] for row in cursor.fetchall()})
-        return keys
+        rows = self._rows_in_chunks(
+            """
+            SELECT file_id, content_key FROM content_signatures
+            WHERE content_key IS NOT NULL AND file_id IN ({placeholders})
+            """,
+            file_ids,
+        )
+        return {row[0]: row[1] for row in rows}
 
     def get_exact_hashes(self, file_ids: Iterable[int]) -> dict[int, str]:
         """SHA-256 values for the given files, for removed-content matching."""
-        ids = list(file_ids)
-        if not ids:
-            return {}
-        hashes: dict[int, str] = {}
-        # Chunked to stay inside SQLite's default parameter limit.
-        for start in range(0, len(ids), 400):
-            chunk = ids[start : start + 400]
-            placeholders = ",".join("?" for _ in chunk)
-            cursor = self.conn.execute(
-                f"SELECT file_id, sha256 FROM exact_hashes WHERE file_id IN ({placeholders})",
-                chunk,
-            )
-            hashes.update({int(row[0]): str(row[1]) for row in cursor.fetchall()})
-        return hashes
+        rows = self._rows_in_chunks(
+            "SELECT file_id, sha256 FROM exact_hashes WHERE file_id IN ({placeholders})",
+            file_ids,
+        )
+        return {int(row[0]): str(row[1]) for row in rows}
 
     def get_content_keys_for_path_keys(self, path_keys: Iterable[str]) -> dict[str, str]:
         """Content keys for the given normalized path keys.
@@ -1261,24 +1218,17 @@ class DatabaseRepository:
         Returns:
             Mapping of path key to content key.
         """
-        keys: dict[str, str] = {}
-        wanted = list(path_keys)
-        # Chunked to stay inside SQLite's default parameter limit
-        for start in range(0, len(wanted), 400):
-            chunk = wanted[start : start + 400]
-            placeholders = ", ".join("?" * len(chunk))
-            cursor = self.conn.execute(
-                f"""
-                SELECT f.normalized_path_key, s.content_key
-                FROM files f
-                JOIN content_signatures s ON s.file_id = f.id
-                WHERE s.content_key IS NOT NULL
-                  AND f.normalized_path_key IN ({placeholders})
-                """,
-                chunk,
-            )
-            keys.update({row[0]: row[1] for row in cursor.fetchall()})
-        return keys
+        rows = self._rows_in_chunks(
+            """
+            SELECT f.normalized_path_key, s.content_key
+            FROM files f
+            JOIN content_signatures s ON s.file_id = f.id
+            WHERE s.content_key IS NOT NULL
+              AND f.normalized_path_key IN ({placeholders})
+            """,
+            path_keys,
+        )
+        return {row[0]: row[1] for row in rows}
 
     # Pair comparison operations
 
@@ -1321,15 +1271,22 @@ class DatabaseRepository:
                     evidence_mode = str(parsed_evidence["mode"])
             except (TypeError, ValueError):
                 evidence_mode = None
-        cursor = self.conn.execute(
-            """
-            INSERT OR REPLACE INTO pair_comparisons (
-                scan_id, file_a_id, file_b_id, algorithm_version, classification,
-                match_fraction, mean_frame_distance, frames_compared,
-                duration_difference, evidence, evidence_mode, created_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        return self._replace_row(
+            "pair_comparisons",
+            (
+                "scan_id",
+                "file_a_id",
+                "file_b_id",
+                "algorithm_version",
+                "classification",
+                "match_fraction",
+                "mean_frame_distance",
+                "frames_compared",
+                "duration_difference",
+                "evidence",
+                "evidence_mode",
+                "created_at",
+            ),
             (
                 scan_id,
                 file_a_id,
@@ -1345,9 +1302,6 @@ class DatabaseRepository:
                 now,
             ),
         )
-        result = cursor.lastrowid
-        assert result is not None
-        return result
 
     # Reusable pair verdicts
 
@@ -1371,15 +1325,13 @@ class DatabaseRepository:
         well as the ids, so a file replaced in place cannot inherit an old
         verdict.
         """
-        row = self.conn.execute(
-            """
-            SELECT * FROM pair_verdicts
-            WHERE file_a_id = ? AND file_b_id = ?
-              AND algorithm_version = ? AND config_fingerprint = ?
-              AND is_trim = ?
-            """,
-            (file_a_id, file_b_id, algorithm_version, config_fingerprint, 1 if is_trim else 0),
-        ).fetchone()
+        lookup = (file_a_id, file_b_id, algorithm_version, config_fingerprint, 1 if is_trim else 0)
+        where = (
+            "WHERE file_a_id = ? AND file_b_id = ? "
+            "AND algorithm_version = ? AND config_fingerprint = ? "
+            "AND is_trim = ?"
+        )
+        row = self._fetch_one(f"SELECT * FROM pair_verdicts {where}", lookup)
         if row is None:
             return None
         if (
@@ -1388,17 +1340,9 @@ class DatabaseRepository:
             or row["size_b"] != size_b
             or row["mtime_b"] != mtime_b
         ):
-            self.conn.execute(
-                """
-                DELETE FROM pair_verdicts
-                WHERE file_a_id = ? AND file_b_id = ?
-                  AND algorithm_version = ? AND config_fingerprint = ?
-                  AND is_trim = ?
-                """,
-                (file_a_id, file_b_id, algorithm_version, config_fingerprint, 1 if is_trim else 0),
-            )
+            self.conn.execute(f"DELETE FROM pair_verdicts {where}", lookup)
             return None
-        return dict(row)
+        return row
 
     def upsert_pair_verdict(
         self,
@@ -1420,16 +1364,26 @@ class DatabaseRepository:
     ) -> None:
         """Store a reusable ordinary pair verdict (never an offset hit)."""
         now = datetime.now(UTC).isoformat()
-        self.conn.execute(
-            """
-            INSERT OR REPLACE INTO pair_verdicts (
-                file_a_id, file_b_id, algorithm_version, config_fingerprint,
-                is_trim, classification, match_fraction, mean_frame_distance,
-                frames_compared, duration_difference, evidence,
-                size_a, mtime_a, size_b, mtime_b, computed_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        self._replace_row(
+            "pair_verdicts",
+            (
+                "file_a_id",
+                "file_b_id",
+                "algorithm_version",
+                "config_fingerprint",
+                "is_trim",
+                "classification",
+                "match_fraction",
+                "mean_frame_distance",
+                "frames_compared",
+                "duration_difference",
+                "evidence",
+                "size_a",
+                "mtime_a",
+                "size_b",
+                "mtime_b",
+                "computed_at",
+            ),
             (
                 file_a_id,
                 file_b_id,
@@ -1452,8 +1406,7 @@ class DatabaseRepository:
 
     # Removed-content memory
 
-    def remember_deleted_content(self, file_id: int) -> bool:
-        """Remember the content identity of a file removed through the app."""
+    def _content_and_digest(self, file_id: int) -> tuple[str | None, str | None]:
         content = self.conn.execute(
             "SELECT content_key FROM content_signatures WHERE file_id = ?",
             (file_id,),
@@ -1462,44 +1415,43 @@ class DatabaseRepository:
             "SELECT sha256 FROM exact_hashes WHERE file_id = ?",
             (file_id,),
         ).fetchone()
-        content_key_value = content["content_key"] if content else None
-        sha256_value = hash_row["sha256"] if hash_row else None
+        return (
+            content["content_key"] if content else None,
+            hash_row["sha256"] if hash_row else None,
+        )
+
+    def _has_present_copy(self, table: str, column: str, value: str, file_id: int) -> bool:
+        row = self.conn.execute(
+            f"""
+            SELECT 1 FROM {table} t
+            JOIN files f ON f.id = t.file_id
+            WHERE t.{column} = ? AND t.file_id != ?
+              AND f.presence = 'present'
+            LIMIT 1
+            """,
+            (value, file_id),
+        ).fetchone()
+        return row is not None
+
+    def remember_deleted_content(self, file_id: int) -> bool:
+        """Remember the content identity of a file removed through the app."""
+        content_key_value, sha256_value = self._content_and_digest(file_id)
         if not content_key_value and not sha256_value:
             return False
         # Remember content only when no present copy of it remains. Removing
         # one of two identical files must not hide every pair involving the
         # keeper they both share a content key with; the memory is for
         # content that actually left the library.
-        if content_key_value:
-            other = self.conn.execute(
-                """
-                SELECT 1 FROM content_signatures cs
-                JOIN files f ON f.id = cs.file_id
-                WHERE cs.content_key = ? AND cs.file_id != ?
-                  AND f.presence = 'present'
-                LIMIT 1
-                """,
-                (content_key_value, file_id),
-            ).fetchone()
-            if other:
-                return False
-        if sha256_value:
-            other = self.conn.execute(
-                """
-                SELECT 1 FROM exact_hashes h
-                JOIN files f ON f.id = h.file_id
-                WHERE h.sha256 = ? AND h.file_id != ?
-                  AND f.presence = 'present'
-                LIMIT 1
-                """,
-                (sha256_value, file_id),
-            ).fetchone()
-            if other:
-                return False
-        file_row = self.conn.execute(
+        if content_key_value and self._has_present_copy(
+            "content_signatures", "content_key", content_key_value, file_id
+        ):
+            return False
+        if sha256_value and self._has_present_copy("exact_hashes", "sha256", sha256_value, file_id):
+            return False
+        file_row = self._fetch_one(
             "SELECT original_path, size FROM files WHERE id = ?",
             (file_id,),
-        ).fetchone()
+        )
         now = datetime.now(UTC).isoformat()
         # A content key is the stable identity; fall back to the exact digest
         # so an exact-only file still leaves a trace.
@@ -1528,16 +1480,7 @@ class DatabaseRepository:
 
     def forget_deleted_content(self, file_id: int) -> int:
         """Forget the remembered removed-content identities for a restored file."""
-        content = self.conn.execute(
-            "SELECT content_key FROM content_signatures WHERE file_id = ?",
-            (file_id,),
-        ).fetchone()
-        hash_row = self.conn.execute(
-            "SELECT sha256 FROM exact_hashes WHERE file_id = ?",
-            (file_id,),
-        ).fetchone()
-        content_key_value = content["content_key"] if content else None
-        sha256_value = hash_row["sha256"] if hash_row else None
+        content_key_value, sha256_value = self._content_and_digest(file_id)
         removed = 0
         if content_key_value:
             cursor = self.conn.execute(
@@ -1591,13 +1534,9 @@ class DatabaseRepository:
         Returns:
             List of comparison dicts.
         """
-        cursor = self.conn.execute(
-            """
-            SELECT * FROM pair_comparisons WHERE scan_id = ? ORDER BY id
-            """,
-            (scan_id,),
+        return self._fetch_all(
+            "SELECT * FROM pair_comparisons WHERE scan_id = ? ORDER BY id", (scan_id,)
         )
-        return [dict(row) for row in cursor.fetchall()]
 
     def delete_pair_comparisons(self, scan_id: int, classification: str | None = None) -> None:
         """Delete pair comparisons for a scan, optionally one class only.
@@ -1620,14 +1559,6 @@ class DatabaseRepository:
             """,
             (scan_id, classification),
         )
-
-    def delete_pair_comparisons_for_scan(self, scan_id: int) -> None:
-        """Delete all pair comparisons for a scan.
-
-        Args:
-            scan_id: Scan ID.
-        """
-        self.delete_pair_comparisons(scan_id)
 
     def set_decision(self, scan_id: int, file_id: int, decision: str) -> None:
         """Record or update a human review decision for a file.
@@ -1691,16 +1622,7 @@ class DatabaseRepository:
             reason: Why the pair was hidden — ``keep_duplicates`` or
                 ``false_positive``. ``None`` records no reason.
         """
-        if reason is not None and reason not in DISMISS_REASONS:
-            raise ValueError(f"unknown dismissal reason: {reason!r}")
-        a, b = sorted((key_a, key_b))
-        self.conn.execute(
-            """
-            INSERT OR IGNORE INTO dismissed_pairs (key_a, key_b, created_at, reason)
-            VALUES (?, ?, ?, ?)
-            """,
-            (a, b, datetime.now(UTC).isoformat(), reason),
-        )
+        self.dismiss_pairs([(key_a, key_b)], reason=reason)
 
     def dismiss_pairs(
         self,
@@ -1847,20 +1769,13 @@ class DatabaseRepository:
         at the call site.
         """
         unique = list(dict.fromkeys(keys))
-        display: dict[str, str] = {}
-        for start in range(0, len(unique), _DELETE_CHUNK):
-            chunk = unique[start : start + _DELETE_CHUNK]
-            if not chunk:
-                continue
-            placeholders = ",".join("?" for _ in chunk)
-            rows = self.conn.execute(
-                "SELECT normalized_path_key, original_path FROM files "
-                f"WHERE normalized_path_key IN ({placeholders}) ORDER BY id",
-                chunk,
-            )
-            for key, original_path in rows:
-                display[str(key)] = str(original_path)
-        return display
+        rows = self._rows_in_chunks(
+            "SELECT normalized_path_key, original_path FROM files "
+            "WHERE normalized_path_key IN ({placeholders}) ORDER BY id",
+            unique,
+            _DELETE_CHUNK,
+        )
+        return {str(key): str(original_path) for key, original_path in rows}
 
     def record_action(
         self,
@@ -1877,13 +1792,18 @@ class DatabaseRepository:
         Returns:
             The new action row id.
         """
-        cursor = self.conn.execute(
-            """
-            INSERT INTO file_actions
-                (file_id, scan_id, action, source_path, quarantine_path,
-                 status, executed_at, error)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        return self._insert_row(
+            "file_actions",
+            (
+                "file_id",
+                "scan_id",
+                "action",
+                "source_path",
+                "quarantine_path",
+                "status",
+                "executed_at",
+                "error",
+            ),
             (
                 file_id,
                 scan_id,
@@ -1895,31 +1815,18 @@ class DatabaseRepository:
                 error,
             ),
         )
-        return int(cursor.lastrowid or 0)
 
     def get_actions(self, scan_id: int | None = None) -> list[dict[str, Any]]:
         """Get file actions, optionally filtered to one scan."""
         if scan_id is None:
-            cursor = self.conn.execute("SELECT * FROM file_actions ORDER BY id")
-        else:
-            cursor = self.conn.execute(
-                """
-                SELECT * FROM file_actions WHERE scan_id = ? ORDER BY id
-                """,
-                (scan_id,),
-            )
-        return [dict(row) for row in cursor.fetchall()]
+            return self._fetch_all("SELECT * FROM file_actions ORDER BY id")
+        return self._fetch_all(
+            "SELECT * FROM file_actions WHERE scan_id = ? ORDER BY id", (scan_id,)
+        )
 
     def get_action_by_id(self, action_id: int) -> dict[str, Any] | None:
         """Get a single file action row by id."""
-        cursor = self.conn.execute(
-            """
-            SELECT * FROM file_actions WHERE id = ?
-            """,
-            (action_id,),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM file_actions WHERE id = ?", (action_id,))
 
     def update_action_status(self, action_id: int, status: str, error: str | None = None) -> None:
         """Update an action's status; sets restored_at for 'restored'."""

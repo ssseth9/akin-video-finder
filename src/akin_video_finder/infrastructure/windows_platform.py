@@ -30,39 +30,6 @@ def is_reparse_point(path: Path) -> bool:
         return False
 
 
-def is_junction(path: Path) -> bool:
-    """Check if a path is a directory junction.
-
-    On Windows, junctions are a type of reparse point. This function
-    specifically checks for junctions vs. other reparse points.
-
-    Args:
-        path: The path to check.
-
-    Returns:
-        True if the path is a junction, False otherwise.
-        Returns False if the path does not exist.
-    """
-    if not is_reparse_point(path):
-        return False
-
-    try:
-        # Try to read the junction target
-        # This is a heuristic - junctions can be distinguished from symlinks
-        # by the fact that they don't require special permissions to create
-        # and have different attribute flags
-        stat_result = os.stat(path, follow_symlinks=False)
-        file_attributes = getattr(stat_result, "st_file_attributes", 0)
-
-        # Junctions have FILE_ATTRIBUTE_DIRECTORY (0x10) and REPARSE_POINT (0x400)
-        # but not FILE_ATTRIBUTE_OFFLINE (0x1000) typically
-        # Additional check: junctions work without special privileges
-        # This is a practical distinction
-        return bool(file_attributes & 0x10)
-    except OSError:
-        return False
-
-
 def is_symbolic_link(path: Path) -> bool:
     """Check if a path is a symbolic link.
 

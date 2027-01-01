@@ -10,11 +10,16 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import pytest  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
 
-import akin_video_finder.gui.app as gui_app  # noqa: E402
-from akin_video_finder.gui import theme  # noqa: E402
+import pytest  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
+
+from akin_video_finder.gui import (
+    formatting,  # noqa: E402
+    theme,  # noqa: E402
+)
 from akin_video_finder.gui.theme import TOKENS, contrast_ratio  # noqa: E402
 
 
@@ -73,5 +78,5 @@ def test_the_match_ramp_endpoints_are_readable(monkeypatch, qapp, dark: bool) ->
     floor = 0.50
     page = TOKENS["page"][1 if dark else 0]
     for fraction in (floor, 0.75, 1.0):
-        color = gui_app._match_color(fraction, floor)
+        color = formatting._match_color(fraction, floor)
         assert contrast_ratio(color, page) >= 4.5, (fraction, dark, color)

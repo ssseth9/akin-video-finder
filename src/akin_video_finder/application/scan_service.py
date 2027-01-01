@@ -157,6 +157,87 @@ class ScanService:
         if self.progress_callback:
             self.progress_callback(event)
 
+    def _summary(
+        self,
+        scan_id: int,
+        status: ScanStatus,
+        *,
+        total_files: int,
+        present_files: int,
+        missing_files: int,
+        error_files: int,
+        cache_hits: int,
+        exact_result: ExactMatchResult | None,
+        perceptual_result: PerceptualMatchResult | None,
+        errors: list[str],
+    ) -> dict[str, Any]:
+        """Build the scan result summary for the completed or interrupted state."""
+        exact = exact_result or ExactMatchResult()
+        perceptual = perceptual_result or PerceptualMatchResult()
+        summary: dict[str, Any] = {
+            "scan_id": scan_id,
+            "status": status.value,
+            "total_files": total_files,
+            "present_files": present_files,
+            "missing_files": missing_files,
+            "error_files": error_files,
+            "cache_hits": cache_hits,
+            "files_hashed": exact.files_hashed,
+            "hash_cache_hits": exact.hash_cache_hits,
+            "exact_pairs": exact.pairs_found,
+            "files_signed": perceptual.files_signed,
+            "signature_cache_hits": perceptual.signature_cache_hits,
+            "signature_pairs": perceptual.signature_pairs,
+            "files_fingerprinted": perceptual.files_fingerprinted,
+            "fingerprint_cache_hits": perceptual.fingerprint_cache_hits,
+        }
+        if perceptual_result is not None:
+            summary["files_head_bagged"] = perceptual.files_head_bagged
+            summary["head_bag_cache_hits"] = perceptual.head_bag_cache_hits
+        summary.update(
+            {
+                "candidate_pairs": perceptual.candidate_pairs,
+                "comparisons": perceptual.comparisons,
+                "comparison_cache_hits": perceptual.comparison_cache_hits,
+                "duration_pruned": perceptual.duration_pruned,
+                "very_likely": perceptual.very_likely,
+                "possible": perceptual.possible,
+                "rejected": perceptual.rejected,
+                "offset_probes": perceptual.offset_probes,
+                "offset_probe_hits": perceptual.offset_probe_hits,
+                "offset_probes_candidates": perceptual.offset_probes_candidates,
+                "offset_probes_cached": perceptual.offset_probes_cached,
+                "offset_probes_reconfirmed": perceptual.offset_probes_reconfirmed,
+                "errors": errors,
+            }
+        )
+        return summary
+
+    def _finish_scan(
+        self,
+        scan_id: int,
+        status: ScanStatus,
+        *,
+        total_files: int,
+        present_files: int,
+        missing_files: int,
+        error_files: int,
+        cache_hits: int,
+        error_summary: str | None,
+    ) -> None:
+        """Write the final scan status row and commit it."""
+        self.repository.update_scan_status(
+            scan_id,
+            status,
+            total_files=total_files,
+            present_files=present_files,
+            missing_files=missing_files,
+            error_files=error_files,
+            cache_hits=cache_hits,
+            error_summary=error_summary,
+        )
+        self.repository.commit()
+
     def scan(self) -> dict:
         """Execute a full scan of all configured roots.
 
@@ -212,7 +293,7 @@ class ScanService:
             for root_config in self.config.roots:
                 self.cancellation_token.wait_if_paused()
                 if self.cancellation_token.is_cancelled():
-                    self.repository.update_scan_status(
+                    self._finish_scan(
                         scan_id,
                         ScanStatus.INTERRUPTED,
                         total_files=total_files,
@@ -222,37 +303,18 @@ class ScanService:
                         cache_hits=cache_hits,
                         error_summary="; ".join(errors),
                     )
-                    self.repository.commit()
-                    return {
-                        "scan_id": scan_id,
-                        "status": ScanStatus.INTERRUPTED.value,
-                        "total_files": total_files,
-                        "present_files": present_files,
-                        "missing_files": missing_files,
-                        "error_files": error_files,
-                        "cache_hits": cache_hits,
-                        "files_hashed": 0,
-                        "hash_cache_hits": 0,
-                        "exact_pairs": 0,
-                        "files_signed": 0,
-                        "signature_cache_hits": 0,
-                        "signature_pairs": 0,
-                        "files_fingerprinted": 0,
-                        "fingerprint_cache_hits": 0,
-                        "candidate_pairs": 0,
-                        "comparisons": 0,
-                        "comparison_cache_hits": 0,
-                        "duration_pruned": 0,
-                        "very_likely": 0,
-                        "possible": 0,
-                        "rejected": 0,
-                        "offset_probes": 0,
-                        "offset_probe_hits": 0,
-                        "offset_probes_candidates": 0,
-                        "offset_probes_cached": 0,
-                        "offset_probes_reconfirmed": 0,
-                        "errors": errors,
-                    }
+                    return self._summary(
+                        scan_id,
+                        ScanStatus.INTERRUPTED,
+                        total_files=total_files,
+                        present_files=present_files,
+                        missing_files=missing_files,
+                        error_files=error_files,
+                        cache_hits=cache_hits,
+                        exact_result=None,
+                        perceptual_result=None,
+                        errors=errors,
+                    )
 
                 try:
                     root_stats = self._scan_root(scan_id, root_config)
@@ -293,7 +355,7 @@ class ScanService:
                 if self.cancellation_token.is_cancelled()
                 else ScanStatus.COMPLETED
             )
-            self.repository.update_scan_status(
+            self._finish_scan(
                 scan_id,
                 final_status,
                 total_files=total_files,
@@ -303,7 +365,6 @@ class ScanService:
                 cache_hits=cache_hits,
                 error_summary="; ".join(errors) if errors else None,
             )
-            self.repository.commit()
 
             self._emit_progress(
                 ProgressEvent(
@@ -314,42 +375,22 @@ class ScanService:
                 )
             )
 
-            return {
-                "scan_id": scan_id,
-                "status": final_status.value,
-                "total_files": total_files,
-                "present_files": present_files,
-                "missing_files": missing_files,
-                "error_files": error_files,
-                "cache_hits": cache_hits,
-                "files_hashed": exact_result.files_hashed,
-                "hash_cache_hits": exact_result.hash_cache_hits,
-                "exact_pairs": exact_result.pairs_found,
-                "files_signed": perceptual_result.files_signed,
-                "signature_cache_hits": perceptual_result.signature_cache_hits,
-                "signature_pairs": perceptual_result.signature_pairs,
-                "files_fingerprinted": perceptual_result.files_fingerprinted,
-                "fingerprint_cache_hits": perceptual_result.fingerprint_cache_hits,
-                "files_head_bagged": perceptual_result.files_head_bagged,
-                "head_bag_cache_hits": perceptual_result.head_bag_cache_hits,
-                "candidate_pairs": perceptual_result.candidate_pairs,
-                "comparisons": perceptual_result.comparisons,
-                "comparison_cache_hits": perceptual_result.comparison_cache_hits,
-                "duration_pruned": perceptual_result.duration_pruned,
-                "very_likely": perceptual_result.very_likely,
-                "possible": perceptual_result.possible,
-                "rejected": perceptual_result.rejected,
-                "offset_probes": perceptual_result.offset_probes,
-                "offset_probe_hits": perceptual_result.offset_probe_hits,
-                "offset_probes_candidates": perceptual_result.offset_probes_candidates,
-                "offset_probes_cached": perceptual_result.offset_probes_cached,
-                "offset_probes_reconfirmed": perceptual_result.offset_probes_reconfirmed,
-                "errors": errors,
-            }
+            return self._summary(
+                scan_id,
+                final_status,
+                total_files=total_files,
+                present_files=present_files,
+                missing_files=missing_files,
+                error_files=error_files,
+                cache_hits=cache_hits,
+                exact_result=exact_result,
+                perceptual_result=perceptual_result,
+                errors=errors,
+            )
 
         except KeyboardInterrupt:
             logger.warning("Scan interrupted")
-            self.repository.update_scan_status(
+            self._finish_scan(
                 scan_id,
                 ScanStatus.INTERRUPTED,
                 total_files=total_files,
@@ -359,11 +400,10 @@ class ScanService:
                 cache_hits=cache_hits,
                 error_summary="; ".join(errors) if errors else "Interrupted",
             )
-            self.repository.commit()
             raise
         except Exception as e:
             logger.exception("Scan failed")
-            self.repository.update_scan_status(
+            self._finish_scan(
                 scan_id,
                 ScanStatus.FAILED,
                 total_files=total_files,
@@ -373,7 +413,6 @@ class ScanService:
                 cache_hits=cache_hits,
                 error_summary=str(e),
             )
-            self.repository.commit()
             raise
 
     def _scan_root(self, scan_id: int, root_config: RootConfig) -> RootScanStats:

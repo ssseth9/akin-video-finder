@@ -14,11 +14,20 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtGui import QColor  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
+
+from PySide6.QtGui import (
+    QColor,  # noqa: E402
+)
+from PySide6.QtWidgets import (  # noqa: E402  # noqa: E402
+    QApplication,
+    QLabel,
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    formatting,  # noqa: E402
+)
 from akin_video_finder.gui.theme import token  # noqa: E402
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
@@ -91,25 +100,25 @@ class TestMatchColor:
     """Amber at the review floor, green at 100 %, no red left in between."""
 
     def test_a_certain_match_is_green(self, qapp):
-        assert _hue(gui_app._match_color(1.0, FLOOR)) == pytest.approx(
+        assert _hue(formatting._match_color(1.0, FLOOR)) == pytest.approx(
             QColor(token("success")).hueF() * 360.0, abs=2.0
         )
 
     def test_the_review_floor_is_amber(self, qapp):
-        assert _hue(gui_app._match_color(FLOOR, FLOOR)) == pytest.approx(
+        assert _hue(formatting._match_color(FLOOR, FLOOR)) == pytest.approx(
             QColor(token("warning")).hueF() * 360.0, abs=2.0
         )
 
     def test_a_strong_possible_sits_between(self, qapp):
         floor_hue = QColor(token("warning")).hueF() * 360.0
         top_hue = QColor(token("success")).hueF() * 360.0
-        assert floor_hue < _hue(gui_app._match_color(0.83, FLOOR)) < top_hue
+        assert floor_hue < _hue(formatting._match_color(0.83, FLOOR)) < top_hue
 
     def test_below_the_floor_stays_amber_and_never_turns_red(self, qapp):
-        assert _hue(gui_app._match_color(0.05, FLOOR)) == pytest.approx(
+        assert _hue(formatting._match_color(0.05, FLOOR)) == pytest.approx(
             QColor(token("warning")).hueF() * 360.0, abs=2.0
         )
-        assert _hue(gui_app._match_color(0.05, FLOOR)) > 20.0
+        assert _hue(formatting._match_color(0.05, FLOOR)) > 20.0
 
 
 class TestTheTitleWearsIt:
@@ -127,5 +136,5 @@ class TestTheTitleWearsIt:
             assert titles
             styles[titles[0].text()] = titles[0].styleSheet()
 
-        assert any(gui_app._match_color(1.0, floor) in style for style in styles.values())
-        assert any(gui_app._match_color(0.83, floor) in style for style in styles.values())
+        assert any(formatting._match_color(1.0, floor) in style for style in styles.values())
+        assert any(formatting._match_color(0.83, floor) in style for style in styles.values())

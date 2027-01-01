@@ -136,9 +136,6 @@ TYPE = {
     "chip": 10,
 }
 
-SPACING = 4
-RADIUS = 8
-
 
 def dark_theme() -> bool:
     """Whether the active application palette is dark."""
@@ -318,45 +315,28 @@ def apply_button_role(button: QPushButton, role: str) -> None:
     button.setProperty("role", role)
 
 
+_BADGE_STYLES: dict[str, tuple[str, str, str]] = {
+    "recommended": ("transparent", "success_text", "success_outline"),
+    "recommended_remove": ("transparent", "danger", "danger_outline"),
+    "kept": ("success_fill", "#052e16", "badge_fill_outline"),
+    "remove": ("danger_fill", "#ffffff", "badge_fill_outline"),
+    "warning": ("warning_soft", "warning", "warning_outline"),
+    "info": ("info_soft", "info", "info_outline"),
+    "accent": ("accent_soft", "accent_text", "accent_outline"),
+}
+_BADGE_NEUTRAL = ("badge_neutral_bg", "badge_neutral_text", "badge_neutral_outline")
+
+
+def _badge_value(value: str) -> str:
+    return token(value) if value in TOKENS else value
+
+
 def badge_style(kind: str) -> str:
     """QSS for a status/class badge label."""
     base = "border-radius:3px;padding:1px 7px;font-size:10px;font-weight:600;"
-    if kind == "recommended":
-        return (
-            f"QLabel{{{base}background:transparent;"
-            f"color:{token('success_text')};border:1px solid {token('success_outline')};}}"
-        )
-    if kind == "recommended_remove":
-        return (
-            f"QLabel{{{base}background:transparent;"
-            f"color:{token('danger')};border:1px solid {token('danger_outline')};}}"
-        )
-    if kind == "kept":
-        return (
-            f"QLabel{{{base}background:{token('success_fill')};color:#052e16;"
-            f"border:1px solid {token('badge_fill_outline')};}}"
-        )
-    if kind == "remove":
-        return (
-            f"QLabel{{{base}background:{token('danger_fill')};color:#ffffff;"
-            f"border:1px solid {token('badge_fill_outline')};}}"
-        )
-    if kind == "warning":
-        return (
-            f"QLabel{{{base}background:{token('warning_soft')};"
-            f"color:{token('warning')};border:1px solid {token('warning_outline')};}}"
-        )
-    if kind == "info":
-        return (
-            f"QLabel{{{base}background:{token('info_soft')};"
-            f"color:{token('info')};border:1px solid {token('info_outline')};}}"
-        )
-    if kind == "accent":
-        return (
-            f"QLabel{{{base}background:{token('accent_soft')};"
-            f"color:{token('accent_text')};border:1px solid {token('accent_outline')};}}"
-        )
+    background, foreground, border = _BADGE_STYLES.get(kind, _BADGE_NEUTRAL)
     return (
-        f"QLabel{{{base}background:{token('badge_neutral_bg')};"
-        f"color:{token('badge_neutral_text')};border:1px solid {token('badge_neutral_outline')};}}"
+        f"QLabel{{{base}background:{_badge_value(background)};"
+        f"color:{_badge_value(foreground)};"
+        f"border:1px solid {_badge_value(border)};}}"
     )

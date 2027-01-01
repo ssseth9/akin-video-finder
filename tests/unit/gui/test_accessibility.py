@@ -16,13 +16,23 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtGui import QAccessible, QKeySequence, QShortcut, QTextCursor  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402  # noqa: E402
+    QApplication,
+    QLabel,
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    compare_dialog,  # noqa: E402
+    dialogs,  # noqa: E402
+    scan_log,  # noqa: E402
+    sheet_loader,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 
@@ -48,7 +58,7 @@ def _ac_name(widget) -> str:
 @pytest.fixture()
 def window(tmp_path, qapp, monkeypatch):
     """A window over one pair, with both videos present on disk."""
-    monkeypatch.setattr(gui_app, "generate_contact_sheet", lambda *a, **k: False)
+    monkeypatch.setattr(sheet_loader, "generate_contact_sheet", lambda *a, **k: False)
     repo = DatabaseRepository(tmp_path / "v.db")
     scan_id = repo.create_scan("test")
     root_id = repo.get_or_create_root(str(tmp_path), str(tmp_path).lower())
@@ -133,7 +143,7 @@ def test_folder_check_cells_say_what_they_toggle(window):
 
 def _open_compare(window, qapp):
     win, _repo, _ids = window
-    dialog = gui_app.CompareDialog(win)
+    dialog = compare_dialog.CompareDialog(win)
     dialog.show()
     dialog.activateWindow()
     QTest.qWait(30)
@@ -185,7 +195,7 @@ def test_enter_opens_the_log_row_under_the_cursor(window, monkeypatch):
     opened: list[str] = []
     monkeypatch.setattr(win, "_reveal_log_path", opened.append)
     video = str(Path(win.files[ids[0]]["original_path"]))
-    win._scan_log_records.append(gui_app._LogEntry("00:00:01", "v0.mp4", path=video))
+    win._scan_log_records.append(scan_log._LogEntry("00:00:01", "v0.mp4", path=video))
     win._render_log()
 
     cursor = win.scan_log.textCursor()
@@ -201,7 +211,7 @@ def test_a_single_click_opens_the_log_row_under_the_pointer(window, monkeypatch)
     opened: list[str] = []
     monkeypatch.setattr(win, "_reveal_log_path", opened.append)
     video = str(Path(win.files[ids[0]]["original_path"]))
-    win._scan_log_records.append(gui_app._LogEntry("00:00:01", "v0.mp4", path=video))
+    win._scan_log_records.append(scan_log._LogEntry("00:00:01", "v0.mp4", path=video))
     win._render_log()
 
     cursor = win.scan_log.textCursor()
@@ -226,7 +236,7 @@ def _dismiss(win, repo, ids):
 def test_ignored_row_acts_on_enter_and_space(window, qapp):
     win, repo, ids = window
     _dismiss(win, repo, ids)
-    dialog = gui_app.HiddenPairsDialog(win)
+    dialog = dialogs.HiddenPairsDialog(win)
     dialog.show()
     qapp.processEvents()
     try:
@@ -249,7 +259,7 @@ def test_ignored_row_acts_on_enter_and_space(window, qapp):
 def test_ignored_cells_have_accessible_names(window, qapp):
     win, repo, ids = window
     _dismiss(win, repo, ids)
-    dialog = gui_app.HiddenPairsDialog(win)
+    dialog = dialogs.HiddenPairsDialog(win)
     try:
         assert dialog.table.accessibleName() == "Hidden matches"
         name_a = Path(win.files[ids[0]]["original_path"]).name

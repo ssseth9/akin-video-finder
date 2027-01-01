@@ -14,10 +14,17 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    resources,  # noqa: E402
+    scan_run,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 
@@ -45,7 +52,7 @@ def window(tmp_path, qapp):
 @pytest.fixture()
 def plays(monkeypatch):
     played: list[Path] = []
-    monkeypatch.setattr(gui_app, "play_scan_complete", played.append)
+    monkeypatch.setattr(scan_run, "play_scan_complete", played.append)
     return played
 
 
@@ -85,7 +92,7 @@ def test_a_hidden_window_stays_silent(window, plays):
 
 
 def test_the_chime_is_a_short_loadable_wav():
-    path = gui_app._resource_path("resources", "sounds", "scan-complete.wav")
+    path = resources._resource_path("resources", "sounds", "scan-complete.wav")
     with wave.open(str(path), "rb") as wav:
         assert wav.getnchannels() == 1
         assert wav.getsampwidth() == 2

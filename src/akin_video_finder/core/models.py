@@ -259,10 +259,3 @@ class CancellationToken:
             watches = list(self._watches)
         for watch in watches:
             watch.fire()
-
-    def reset(self) -> None:
-        """Reset the cancellation and pause state."""
-        with self._condition:
-            self._cancelled = False
-            self._paused = False
-            self._condition.notify_all()

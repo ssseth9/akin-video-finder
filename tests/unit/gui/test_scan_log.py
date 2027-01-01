@@ -17,11 +17,20 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QPlainTextEdit  # noqa: E402
+
+from PySide6.QtWidgets import (  # noqa: E402  # noqa: E402
+    QApplication,
+    QPlainTextEdit,
+    QPushButton,
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
 from akin_video_finder.core.models import ProgressEvent  # noqa: E402
+from akin_video_finder.gui import (
+    formatting,  # noqa: E402
+    scan_log,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 
@@ -95,9 +104,9 @@ class TestRowFormat:
         assert re.fullmatch(r"\d\d:\d\d:\d\d\.\d{3}", win._log_rendered[-1].stamp)
 
     def test_duration_reads_like_a_duration(self):
-        assert gui_app._duration(0.84) == "840 ms"
-        assert gui_app._duration(26.94) == "26.9 s"
-        assert gui_app._duration(192) == "3 m 12 s"
+        assert formatting._duration(0.84) == "840 ms"
+        assert formatting._duration(26.94) == "26.9 s"
+        assert formatting._duration(192) == "3 m 12 s"
 
 
 class TestFilters:
@@ -161,7 +170,7 @@ class TestFilters:
     def test_the_toolbar_names_errors_and_the_copy_action(self, window):
         win = window()
         assert win._log_errors_box.text() == "Errors only"
-        assert "Copy log" in [b.text() for b in win.findChildren(gui_app.QPushButton)]
+        assert "Copy log" in [b.text() for b in win.findChildren(QPushButton)]
 
     def test_footer_says_how_much_is_hidden(self, window):
         win = window()
@@ -191,11 +200,11 @@ class TestPhaseNames:
     )
 
     def test_every_phase_the_scanner_emits_has_a_label(self):
-        assert set(gui_app._PHASE_LABELS) == set(self.PHASES)
+        assert set(scan_log._PHASE_LABELS) == set(self.PHASES)
 
     def test_no_pipeline_vocabulary_survives(self):
         jargon = ("probe", "hash", "sign", "fingerprint", "block", "verif", "phase", "head")
-        for label in gui_app._PHASE_LABELS.values():
+        for label in scan_log._PHASE_LABELS.values():
             assert not [word for word in jargon if word in label.lower()], label
 
     def test_banners_use_the_label(self, window):
@@ -208,10 +217,10 @@ class TestPhaseNames:
         assert headings == ["Finding videos", "Reading details"]
 
     def test_unknown_phase_keeps_a_tidied_name(self):
-        assert gui_app._phase_label("new_stage") == "New stage"
+        assert scan_log._phase_label("new_stage") == "New stage"
 
     def test_the_start_matching_phase_uses_the_chosen_name(self):
-        assert gui_app._phase_label("headbag") == "Matching video starts"
+        assert scan_log._phase_label("headbag") == "Matching video starts"
 
 
 class TestScanShape:
@@ -608,20 +617,20 @@ class TestEmphasis:
         # whatever the machine took, and a loaded box can make it 16 ms
         assert result.text.startswith("Finding videos        1 file in "), result.text
         # No colour, no weight — the palette's own text, same as any line
-        assert gui_app._LOG_STYLES["phase"] == (None, None, False)
-        assert gui_app._LOG_STYLES["phase"] == gui_app._LOG_STYLES["info"]
+        assert scan_log._LOG_STYLES["phase"] == (None, None, False)
+        assert scan_log._LOG_STYLES["phase"] == scan_log._LOG_STYLES["info"]
 
     def test_only_warnings_and_errors_colour_their_text(self):
         # The banner is bold but uncoloured: the STAGE pill beside it is
         # what carries the stage's colour, and two colours on the row that
         # says the least is one too many
-        assert gui_app._LOG_STYLES["heading"] == (None, None, True)
+        assert scan_log._LOG_STYLES["heading"] == (None, None, True)
         for level in ("heading", "phase", "info", "summary"):
-            assert gui_app._LOG_STYLES[level][:2] == (None, None), level
+            assert scan_log._LOG_STYLES[level][:2] == (None, None), level
         for level in ("phase", "info", "summary"):
-            assert gui_app._LOG_STYLES[level][2] is False, level
-        assert gui_app._LOG_STYLES["warn"][:2] != (None, None)
-        assert gui_app._LOG_STYLES["error"][:2] != (None, None)
+            assert scan_log._LOG_STYLES[level][2] is False, level
+        assert scan_log._LOG_STYLES["warn"][:2] != (None, None)
+        assert scan_log._LOG_STYLES["error"][:2] != (None, None)
 
     def test_a_count_never_reaches_the_log_as_a_row(self, window):
         win = window()
@@ -637,7 +646,7 @@ class TestEmphasis:
         win._on_scan_progress(_event("discovery", 1, 2, "P:/v/a.mp4"))
         win._on_scan_progress(_event("probing", 1, 6449, "P:/v/a.mp4"))  # ends discovery
         win._on_scan_progress(_event("fingerprinting", 1, 6449, "P:/v/b.mp4"))  # ends probing
-        width = gui_app._LOG_PHASE_WIDTH
+        width = scan_log._LOG_PHASE_WIDTH
         finished = [t for t in _records(win) if " in " in t and t[:width].strip()]
         assert len(finished) >= 2
         for row in finished:
@@ -668,7 +677,7 @@ class TestRowLayout:
 
     def test_colons_that_are_not_drives_are_left_alone(self):
         # A time or a ratio must not be mistaken for a path
-        assert gui_app._tidy_drive_letters("stopped at 12:30 (a:b)") == "stopped at 12:30 (a:b)"
+        assert scan_log._tidy_drive_letters("stopped at 12:30 (a:b)") == "stopped at 12:30 (a:b)"
 
 
 class TestRailColumn:
@@ -699,10 +708,10 @@ class TestRailColumn:
         win._on_scan_progress(_event("discovery", 1, 2, "P:/v/a.mp4"))
         heading = next(e for e in win._scan_log_records if e.level == "heading")
         detail = next(e for e in win._scan_log_records if e.level == "detail")
-        assert gui_app._LOG_EVENT_MARKS["heading"] in win._log_row_html(heading)
-        assert gui_app._LOG_EVENT_MARKS["detail"] in win._log_row_html(detail)
-        assert gui_app._LOG_EVENT_MARKS["info"] in win._log_row_html(
-            gui_app._LogEntry(stamp="00:00:00", text="summary", level="summary")
+        assert scan_log._LOG_EVENT_MARKS["heading"] in win._log_row_html(heading)
+        assert scan_log._LOG_EVENT_MARKS["detail"] in win._log_row_html(detail)
+        assert scan_log._LOG_EVENT_MARKS["info"] in win._log_row_html(
+            scan_log._LogEntry(stamp="00:00:00", text="summary", level="summary")
         )
 
     def test_a_row_with_no_stage_leaves_no_stage_text(self, window):
@@ -722,7 +731,7 @@ class TestRailColumn:
         # The count and a duration, never the stage's own name. The duration is
         # measured, so it cannot be asserted exactly — a busy machine turns
         # "0 ms" into something else and the test would fail for no reason.
-        text = gui_app._event_text(result)
+        text = scan_log._event_text(result)
         assert text.startswith("1 file in ")
         assert text.endswith(" ms")
         assert "Finding videos" not in text
@@ -732,7 +741,7 @@ class TestRailColumn:
         win = window()
         win._on_scan_progress(_event("discovery", 1, 2, "P:/v/a.mp4"))
         banner = next(e for e in win._scan_log_records if e.level == "heading")
-        assert gui_app._event_text(banner) == "Finding videos"
+        assert scan_log._event_text(banner) == "Finding videos"
 
     @staticmethod
     def _report(errors=()):
@@ -802,7 +811,7 @@ class TestLiveRate:
         # 5.000 s reads 200, over 5.003 s it rounds down to 199. The clock is
         # the test's, so the assertion is about the arithmetic, not the load.
         clock = [1_000.0]
-        monkeypatch.setattr(gui_app.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         win._on_scan_progress(_event("probing", 100, 6449, "P:/v/a.mp4"))
         clock[0] += 5.0
         win._on_scan_progress(_event("probing", 1100, 6449, "P:/v/b.mp4"))
@@ -815,7 +824,7 @@ class TestLiveRate:
     def test_a_working_phase_says_how_much_is_left(self, window, monkeypatch):
         win = window()
         clock = [1_000.0]
-        monkeypatch.setattr(gui_app.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         win._on_scan_progress(_event("probing", 100, 6449, "P:/v/a.mp4"))
         clock[0] += 5.0
         win._on_scan_progress(_event("probing", 1100, 6449, "P:/v/b.mp4"))
@@ -828,7 +837,7 @@ class TestLiveRate:
         # keep the fast units' "~2 s left" frozen for as long as it runs.
         win = window()
         clock = [1_000.0]
-        monkeypatch.setattr(gui_app.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         win._on_scan_progress(_event("probing", 5, 11, "P:/v/a.mp4"))
         clock[0] += 10.0
         win._on_scan_progress(_event("probing", 10, 11, "P:/v/b.mp4"))
@@ -847,7 +856,7 @@ class TestLiveRate:
         # "~2 s left" to "~4 h left" inside a second is worse than none
         win = window()
         clock = [1_000.0]
-        monkeypatch.setattr(gui_app.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         win._on_scan_progress(_event("probing", 1, 6449, "P:/v/a.mp4"))
         clock[0] += 0.5
         win._on_scan_progress(_event("probing", 80, 6449, "P:/v/b.mp4"))
@@ -860,7 +869,7 @@ class TestLiveRate:
         # library — the one the per-minute reading alone did not answer
         win = window()
         clock = [1_000.0]
-        monkeypatch.setattr(gui_app.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         win._on_scan_progress(_event("offset", 20, 420, "P:/v/a.mp4"))
         clock[0] += 600.0
         win._on_scan_progress(_event("offset", 40, 420, "P:/v/b.mp4"))
@@ -877,7 +886,7 @@ class TestLiveRate:
         # still minutes from done.
         win = window()
         clock = [1_000.0]
-        monkeypatch.setattr(gui_app.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         win._on_scan_progress(_event("probing", 10, 100, "P:/v/a.mp4"))
         # The timer repaints while the slow unit runs, which used to fill the
         # window with flat readings and drop the slow unit out of it
@@ -903,7 +912,7 @@ class TestLiveRate:
         # normal there, so the guard must wait for the phase's own gaps.
         win = window()
         clock = [1_000.0]
-        monkeypatch.setattr(gui_app.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         win._on_scan_progress(_event("offset", 20, 420, "P:/v/a.mp4"))
         clock[0] += 600.0
         win._on_scan_progress(_event("offset", 40, 420, "P:/v/b.mp4"))
@@ -922,13 +931,13 @@ class TestLiveRate:
         assert "left" not in text
 
     def test_estimates_read_as_coarse_units(self):
-        assert gui_app._eta_text(0.4) == "~1 s left"
-        assert gui_app._eta_text(27.4) == "~27 s left"
-        assert gui_app._eta_text(60.0) == "~1 min left"
-        assert gui_app._eta_text(5400.0) == "~1 h 30 min left"
+        assert scan_log._eta_text(0.4) == "~1 s left"
+        assert scan_log._eta_text(27.4) == "~27 s left"
+        assert scan_log._eta_text(60.0) == "~1 min left"
+        assert scan_log._eta_text(5400.0) == "~1 h 30 min left"
         # A minute that rounds up to the hour is an hour, not "~1 h 60 min"
-        assert gui_app._eta_text(7199.0) == "~2 h left"
-        assert gui_app._eta_text(129_600.0) == "~2 days left"
+        assert scan_log._eta_text(7199.0) == "~2 h left"
+        assert scan_log._eta_text(129_600.0) == "~2 days left"
 
     def test_a_slow_phase_shows_no_rate_at_all(self, window):
         win = window()
@@ -949,19 +958,19 @@ class TestLiveRate:
 
     def test_rates_read_as_rates(self):
         # Fast phases keep per-second figures; a slow one states the minute
-        assert gui_app._rate_phrase(1.0, "file") == "1 file/s"
-        assert gui_app._rate_phrase(500.0, "file") == "500 files/s"
-        assert gui_app._rate_phrase(38955.0, "pair") == "38,955 pairs/s"
+        assert scan_log._rate_phrase(1.0, "file") == "1 file/s"
+        assert scan_log._rate_phrase(500.0, "file") == "500 files/s"
+        assert scan_log._rate_phrase(38955.0, "pair") == "38,955 pairs/s"
         # The offset probe's real reading: "0.1 pairs/s" is 6 pairs a minute
-        assert gui_app._rate_phrase(0.1, "pair") == "6 pairs/min"
-        assert gui_app._rate_phrase(0.2, "file") == "12 files/min"
+        assert scan_log._rate_phrase(0.1, "pair") == "6 pairs/min"
+        assert scan_log._rate_phrase(0.2, "file") == "12 files/min"
         # Singular unit when the minute carries exactly one
-        assert gui_app._rate_phrase(1.0 / 60.0, "pair") == "1 pair/min"
+        assert scan_log._rate_phrase(1.0 / 60.0, "pair") == "1 pair/min"
 
     def test_a_rate_that_rounds_to_zero_is_left_out(self):
         # 0.0008 pairs/s is 0.048/min: "0 pairs/min" would read as stuck
-        assert gui_app._rate_text(0.0008, "file") == ""
-        assert gui_app._rate_text(0.001, "file") == "0.1 files/min"
+        assert scan_log._rate_text(0.0008, "file") == ""
+        assert scan_log._rate_text(0.001, "file") == "0.1 files/min"
 
 
 class TestPairsReadInFull:

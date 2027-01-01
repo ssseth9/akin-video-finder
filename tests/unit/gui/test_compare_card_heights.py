@@ -14,10 +14,17 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    compare_dialog,  # noqa: E402
+    sheet_loader,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 
@@ -36,7 +43,7 @@ def _pump(app, seconds: float) -> None:
 @pytest.fixture()
 def window(tmp_path, qapp, monkeypatch):
     """A MainWindow over one reviewable pair, with sheets stubbed out."""
-    monkeypatch.setattr(gui_app, "generate_contact_sheet", lambda *a, **k: False)
+    monkeypatch.setattr(sheet_loader, "generate_contact_sheet", lambda *a, **k: False)
 
     cfg = Config(roots=[RootConfig(path=str(tmp_path))])
     cfg = replace(cfg, reporting=replace(cfg.reporting, output_directory=str(tmp_path / "reports")))
@@ -73,7 +80,7 @@ def window(tmp_path, qapp, monkeypatch):
 
 
 def test_compare_cards_share_one_height(window, qapp):
-    dialog = gui_app.CompareDialog(window)
+    dialog = compare_dialog.CompareDialog(window)
     try:
         dialog.show()
         _pump(qapp, 0.6)  # let layout settle and the debounce fire

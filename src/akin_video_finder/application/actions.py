@@ -222,6 +222,77 @@ class ActionService:
             plan.removals.append(PlannedRemoval(fid, path, stat.st_size, stat.st_mtime_ns, dest))
         return plan
 
+    def _preflight(
+        self, plan: RemovalPlan, entry: PlannedRemoval, protected: tuple[str, ...]
+    ) -> bool:
+        """Record a skip and return True when the entry is no longer safe to act on."""
+        if is_protected(entry.path, protected):
+            plan.skipped.append(
+                SkippedRemoval(entry.file_id, str(entry.path), PROTECTED_FOLDER_REASON)
+            )
+            return True
+        if _changed_since_plan(entry):
+            plan.skipped.append(
+                SkippedRemoval(entry.file_id, str(entry.path), "file changed since plan")
+            )
+            return True
+        return False
+
+    def _record_move(self, entry: PlannedRemoval, scan_id: int, action: str, dest: Path) -> int:
+        """Record an action as pending and commit the intent before moving."""
+        # Intent first: if the post-op commit fails, a 'pending' row
+        # still proves the action was attempted — the alternative is
+        # a moved file with no durable record at all
+        action_id = self.repository.record_action(
+            entry.file_id,
+            scan_id,
+            action,
+            str(entry.path),
+            str(dest),
+            status="pending",
+        )
+        self.repository.commit()
+        return action_id
+
+    def _complete_action(
+        self,
+        action_id: int,
+        entry: PlannedRemoval,
+        scan_id: int,
+        *,
+        status: str = "executed",
+        note: str | None = None,
+        remember_deleted: bool = False,
+    ) -> None:
+        """Mark the file gone after the operation succeeded."""
+        self.repository.update_action_status(action_id, status, note)
+        # No longer at the scanned path — drop it from review;
+        # the action consumed its 'remove' mark
+        self.repository.mark_file_missing(entry.file_id, scan_id)
+        if remember_deleted:
+            self.repository.remember_deleted_content(entry.file_id)
+        self.repository.clear_decision(scan_id, entry.file_id)
+
+    def _move_and_record(
+        self,
+        entry: PlannedRemoval,
+        dest: Path,
+        action_id: int,
+        scan_id: int,
+        *,
+        remember_deleted: bool,
+        log_label: str,
+    ) -> bool:
+        """Move the file and update its action; return False on OSError."""
+        try:
+            _move_no_overwrite(entry.path, dest)
+        except OSError as e:
+            logger.warning(f"{log_label} failed for {entry.path}: {e}")
+            self.repository.update_action_status(action_id, "failed", str(e))
+            return False
+        self._complete_action(action_id, entry, scan_id, remember_deleted=remember_deleted)
+        return True
+
     def execute_plan(self, plan: RemovalPlan, scan_id: int) -> dict[str, int]:
         """Move planned files to quarantine and record each action.
 
@@ -231,15 +302,7 @@ class ActionService:
         moved = failed = 0
         protected = self._protected_keys()
         for entry in plan.removals:
-            if is_protected(entry.path, protected):
-                plan.skipped.append(
-                    SkippedRemoval(entry.file_id, str(entry.path), PROTECTED_FOLDER_REASON)
-                )
-                continue
-            if _changed_since_plan(entry):
-                plan.skipped.append(
-                    SkippedRemoval(entry.file_id, str(entry.path), "file changed since plan")
-                )
+            if self._preflight(plan, entry, protected):
                 continue
             try:
                 dest = self._dedupe_destination(entry.quarantine_path)
@@ -247,32 +310,18 @@ class ActionService:
                 logger.warning(f"Quarantine destination unavailable for {entry.path}: {e}")
                 failed += 1
                 continue
-            # Intent first: if the post-op commit fails, a 'pending' row
-            # still proves the action was attempted — the alternative is
-            # a moved file with no durable record at all
-            action_id = self.repository.record_action(
-                entry.file_id,
+            action_id = self._record_move(entry, scan_id, "quarantine", dest)
+            if self._move_and_record(
+                entry,
+                dest,
+                action_id,
                 scan_id,
-                "quarantine",
-                str(entry.path),
-                str(dest),
-                status="pending",
-            )
-            self.repository.commit()
-            try:
-                _move_no_overwrite(entry.path, dest)
-            except OSError as e:
-                logger.warning(f"Quarantine failed for {entry.path}: {e}")
-                self.repository.update_action_status(action_id, "failed", str(e))
+                remember_deleted=True,
+                log_label="Quarantine",
+            ):
+                moved += 1
+            else:
                 failed += 1
-                continue
-            self.repository.update_action_status(action_id, "executed")
-            # No longer at the scanned path — drop it from review;
-            # the action consumed its 'remove' mark
-            self.repository.mark_file_missing(entry.file_id, scan_id)
-            self.repository.remember_deleted_content(entry.file_id)
-            self.repository.clear_decision(scan_id, entry.file_id)
-            moved += 1
         self.repository.commit()
         return {"moved": moved, "failed": failed, "skipped": len(plan.skipped)}
 
@@ -285,15 +334,7 @@ class ActionService:
         moved = failed = 0
         protected = self._protected_keys()
         for entry in plan.removals:
-            if is_protected(entry.path, protected):
-                plan.skipped.append(
-                    SkippedRemoval(entry.file_id, str(entry.path), PROTECTED_FOLDER_REASON)
-                )
-                continue
-            if _changed_since_plan(entry):
-                plan.skipped.append(
-                    SkippedRemoval(entry.file_id, str(entry.path), "file changed since plan")
-                )
+            if self._preflight(plan, entry, protected):
                 continue
             try:
                 dest = self._dedupe_destination(dest_dir / entry.path.name)
@@ -301,26 +342,18 @@ class ActionService:
                 logger.warning(f"Move destination unavailable for {entry.path}: {e}")
                 failed += 1
                 continue
-            action_id = self.repository.record_action(
-                entry.file_id,
+            action_id = self._record_move(entry, scan_id, "move", dest)
+            if self._move_and_record(
+                entry,
+                dest,
+                action_id,
                 scan_id,
-                "move",
-                str(entry.path),
-                str(dest),
-                status="pending",
-            )
-            self.repository.commit()
-            try:
-                _move_no_overwrite(entry.path, dest)
-            except OSError as e:
-                logger.warning(f"Move failed for {entry.path}: {e}")
-                self.repository.update_action_status(action_id, "failed", str(e))
+                remember_deleted=False,
+                log_label="Move",
+            ):
+                moved += 1
+            else:
                 failed += 1
-                continue
-            self.repository.update_action_status(action_id, "executed")
-            self.repository.mark_file_missing(entry.file_id, scan_id)
-            self.repository.clear_decision(scan_id, entry.file_id)
-            moved += 1
         self.repository.commit()
         return {"moved": moved, "failed": failed, "skipped": len(plan.skipped)}
 
@@ -339,15 +372,7 @@ class ActionService:
         trashed = quarantined = failed = 0
         protected = self._protected_keys()
         for entry in plan.removals:
-            if is_protected(entry.path, protected):
-                plan.skipped.append(
-                    SkippedRemoval(entry.file_id, str(entry.path), PROTECTED_FOLDER_REASON)
-                )
-                continue
-            if _changed_since_plan(entry):
-                plan.skipped.append(
-                    SkippedRemoval(entry.file_id, str(entry.path), "file changed since plan")
-                )
+            if self._preflight(plan, entry, protected):
                 continue
             try:
                 dest = self._dedupe_destination(entry.quarantine_path)
@@ -355,31 +380,33 @@ class ActionService:
                 logger.warning(f"Delete destination unavailable for {entry.path}: {e}")
                 failed += 1
                 continue
-            action_id = self.repository.record_action(
-                entry.file_id,
-                scan_id,
-                "delete",
-                str(entry.path),
-                str(dest),
-                status="pending",
-            )
-            self.repository.commit()
+            action_id = self._record_move(entry, scan_id, "delete", dest)
             try:
                 if send_to_recycle_bin(entry.path):
-                    self.repository.update_action_status(action_id, "deleted", "recycle")
+                    self._complete_action(
+                        action_id,
+                        entry,
+                        scan_id,
+                        status="deleted",
+                        note="recycle",
+                        remember_deleted=True,
+                    )
                     trashed += 1
                 else:
                     _move_no_overwrite(entry.path, dest)
-                    self.repository.update_action_status(action_id, "executed", "quarantine")
+                    self._complete_action(
+                        action_id,
+                        entry,
+                        scan_id,
+                        note="quarantine",
+                        remember_deleted=True,
+                    )
                     quarantined += 1
             except OSError as e:
                 logger.warning(f"Delete failed for {entry.path}: {e}")
                 self.repository.update_action_status(action_id, "failed", str(e))
                 failed += 1
                 continue
-            self.repository.mark_file_missing(entry.file_id, scan_id)
-            self.repository.remember_deleted_content(entry.file_id)
-            self.repository.clear_decision(scan_id, entry.file_id)
         self.repository.commit()
         return {
             "trashed": trashed,

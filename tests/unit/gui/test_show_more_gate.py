@@ -14,10 +14,16 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    review_page,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 
@@ -27,7 +33,7 @@ def qapp():
 
 
 def _window(tmp_path, qapp, monkeypatch):
-    monkeypatch.setattr(gui_app, "RESULT_PAGE_SIZE", 2)
+    monkeypatch.setattr(review_page, "RESULT_PAGE_SIZE", 2)
     cfg = Config(roots=[RootConfig(path=str(tmp_path))])
     cfg = replace(
         cfg,

@@ -3,7 +3,9 @@
 import logging
 import os
 import sys
+import tempfile
 from pathlib import Path
+from typing import Any
 
 import typer
 
@@ -15,6 +17,7 @@ from akin_video_finder.configuration.loader import (
     generate_example_config,
     load_config,
 )
+from akin_video_finder.configuration.models import Config
 from akin_video_finder.core.models import FilePresence, ProgressEvent, ScanStatus
 from akin_video_finder.infrastructure.video_tools import (
     check_video_tools,
@@ -84,15 +87,82 @@ def setup_logging(level: str, file_path: str | None = None) -> None:
     )
 
 
-@app.command()
-def doctor(
-    config_path: Path = typer.Option(
+def _config_option() -> Any:
+    """Shared ``--config`` option for commands that load a config file."""
+    return typer.Option(
         ...,
         "--config",
         "-c",
         help="Path to configuration file",
         exists=True,
-    ),
+    )
+
+
+def _load_config_or_exit(config_path: Path) -> Config:
+    """Load configuration or print an error and exit with code 1."""
+    try:
+        return load_config(config_path)
+    except (FileNotFoundError, ConfigValidationError) as e:
+        _err(f"Configuration error: {e}")
+        raise typer.Exit(code=1) from None
+
+
+def _require_database(config: Config) -> Path:
+    """Return the database path or print the missing-database message and exit."""
+    db_path = Path(config.database.path)
+    if not db_path.exists():
+        typer.echo(f"Database not found: {db_path}")
+        typer.echo("Run a scan first to create the database")
+        raise typer.Exit(code=1)
+    return db_path
+
+
+def _setup_scan_logging(config: Config) -> None:
+    """Configure logging next to the database when no log file is set."""
+    setup_logging(
+        config.logging.level,
+        # No configured file = log next to the database so errors persist
+        config.logging.file_path or str(Path(config.database.path).with_suffix(".log")),
+    )
+
+
+def _probe_writable(directory: Path) -> bool:
+    """Return True when a temporary file can be created in ``directory``."""
+    temp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=".akin-write-test-",
+            dir=directory,
+            delete=False,
+        ) as handle:
+            temp_path = handle.name
+            handle.write(b"ok")
+    except OSError:
+        return False
+    finally:
+        if temp_path is not None:
+            Path(temp_path).unlink(missing_ok=True)
+    return True
+
+
+def _check_directory(label: str, directory: Path, create_hint: str) -> bool:
+    """Check that a directory exists and is writable; return True on error."""
+    if not directory.exists():
+        typer.echo(f"[WARN] {label} does not exist: {directory}")
+        typer.echo(f"  {create_hint}")
+        return False
+    typer.echo(f"[OK] {label} exists: {directory}")
+    if _probe_writable(directory):
+        typer.echo(f"[OK] {label} is writable")
+        return False
+    _err(f"[ERROR] {label} is not writable: {directory}")
+    return True
+
+
+@app.command()
+def doctor(
+    config_path: Path = _config_option(),
 ) -> None:
     """Validate configuration and dependencies."""
     typer.echo(f"Akin Video Finder v{__version__}")
@@ -134,52 +204,21 @@ def doctor(
         else:
             typer.echo(f"[OK] {name} found: {status.resolved} ({version})")
 
-    def _probe_writable(directory: Path) -> bool:
-        import tempfile as _tempfile
-
-        temp_path: str | None = None
-        try:
-            with _tempfile.NamedTemporaryFile(
-                mode="wb",
-                prefix=".akin-write-test-",
-                dir=directory,
-                delete=False,
-            ) as handle:
-                temp_path = handle.name
-                handle.write(b"ok")
-        except OSError:
-            return False
-        finally:
-            if temp_path is not None:
-                Path(temp_path).unlink(missing_ok=True)
-        return True
-
     # Check database parent directory
-    db_path = Path(config.database.path)
-    db_parent = db_path.parent
-    if db_parent.exists():
-        typer.echo(f"[OK] Database parent directory exists: {db_parent}")
-        if _probe_writable(db_parent):
-            typer.echo("[OK] Database parent directory is writable")
-        else:
-            has_error = True
-            _err(f"[ERROR] Database parent directory is not writable: {db_parent}")
-    else:
-        typer.echo(f"[WARN] Database parent directory does not exist: {db_parent}")
-        typer.echo("  It will be created on first scan")
+    if _check_directory(
+        "Database parent directory",
+        Path(config.database.path).parent,
+        "It will be created on first scan",
+    ):
+        has_error = True
 
     # Check report directory
-    report_dir = Path(config.reporting.output_directory)
-    if report_dir.exists():
-        typer.echo(f"[OK] Report directory exists: {report_dir}")
-        if _probe_writable(report_dir):
-            typer.echo("[OK] Report directory is writable")
-        else:
-            has_error = True
-            _err(f"[ERROR] Report directory is not writable: {report_dir}")
-    else:
-        typer.echo(f"[WARN] Report directory does not exist: {report_dir}")
-        typer.echo("  It will be created on first export")
+    if _check_directory(
+        "Report directory",
+        Path(config.reporting.output_directory),
+        "It will be created on first export",
+    ):
+        has_error = True
 
     # Check roots
     typer.echo()
@@ -225,9 +264,8 @@ def init_config(
 
     example = generate_example_config()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    import tempfile as _tempfile
 
-    fd, temp_name = _tempfile.mkstemp(
+    fd, temp_name = tempfile.mkstemp(
         prefix=f".{output_path.name}.", suffix=".tmp", dir=output_path.parent
     )
     try:
@@ -243,21 +281,11 @@ def init_config(
 
 @app.command()
 def scan(
-    config_path: Path = typer.Option(
-        ...,
-        "--config",
-        "-c",
-        help="Path to configuration file",
-        exists=True,
-    ),
+    config_path: Path = _config_option(),
 ) -> None:
     """Scan configured roots for video files."""
     # Load configuration
-    try:
-        config = load_config(config_path)
-    except (FileNotFoundError, ConfigValidationError) as e:
-        _err(f"Configuration error: {e}")
-        raise typer.Exit(code=1) from None
+    config = _load_config_or_exit(config_path)
 
     if not config.roots:
         # A scan with nothing to walk still creates a scan row and reports
@@ -285,11 +313,7 @@ def scan(
         )
 
     # Setup logging
-    setup_logging(
-        config.logging.level,
-        # No configured file = log next to the database so errors persist
-        config.logging.file_path or str(Path(config.database.path).with_suffix(".log")),
-    )
+    _setup_scan_logging(config)
 
     # Initialize repository
     db_path = Path(config.database.path)
@@ -413,28 +437,14 @@ def scan(
 
 @app.command()
 def status(
-    config_path: Path = typer.Option(
-        ...,
-        "--config",
-        "-c",
-        help="Path to configuration file",
-        exists=True,
-    ),
+    config_path: Path = _config_option(),
 ) -> None:
     """Show the status of the most recent scan."""
     # Load configuration
-    try:
-        config = load_config(config_path)
-    except (FileNotFoundError, ConfigValidationError) as e:
-        _err(f"Configuration error: {e}")
-        raise typer.Exit(code=1) from None
+    config = _load_config_or_exit(config_path)
 
     # Initialize repository
-    db_path = Path(config.database.path)
-    if not db_path.exists():
-        typer.echo(f"Database not found: {db_path}")
-        typer.echo("Run a scan first to create the database")
-        raise typer.Exit(code=1)
+    db_path = _require_database(config)
 
     repository = DatabaseRepository(db_path)
 
@@ -484,13 +494,7 @@ def status(
 
 @app.command()
 def cleanup(
-    config_path: Path = typer.Option(
-        ...,
-        "--config",
-        "-c",
-        help="Path to configuration file",
-        exists=True,
-    ),
+    config_path: Path = _config_option(),
     apply: bool = typer.Option(
         False,
         "--apply",
@@ -504,17 +508,9 @@ def cleanup(
     inventory, and a row the app quarantined or deleted is kept because its
     action record is what restore needs.
     """
-    try:
-        config = load_config(config_path)
-    except (FileNotFoundError, ConfigValidationError) as e:
-        _err(f"Configuration error: {e}")
-        raise typer.Exit(code=1) from None
+    config = _load_config_or_exit(config_path)
 
-    db_path = Path(config.database.path)
-    if not db_path.exists():
-        typer.echo(f"Database not found: {db_path}")
-        typer.echo("Run a scan first to create the database")
-        raise typer.Exit(code=1)
+    db_path = _require_database(config)
 
     repository = DatabaseRepository(db_path)
     try:
@@ -541,7 +537,6 @@ def cleanup(
 
         if not plan.candidates:
             typer.echo("Nothing to clean up.")
-            repository.close()
             return
 
         if not apply:
@@ -551,29 +546,22 @@ def cleanup(
                 typer.echo(f"  ... and {plan.deletable - 10:,} more")
             typer.echo()
             typer.echo("Nothing was deleted. Re-run with --apply to remove these rows.")
-            repository.close()
             return
 
         deleted = service.apply(plan)
         typer.echo(f"Removed {deleted:,} rows. Their cached probes, hashes,")
         typer.echo("signatures and pair history went with them; no file was touched.")
-        repository.close()
 
     except Exception as e:
         _err(f"Error cleaning up: {e}")
-        repository.close()
         raise typer.Exit(code=1) from None
+    finally:
+        repository.close()
 
 
 @app.command()
 def report(
-    config_path: Path = typer.Option(
-        ...,
-        "--config",
-        "-c",
-        help="Path to configuration file",
-        exists=True,
-    ),
+    config_path: Path = _config_option(),
     format: str = typer.Option(
         "json",
         "--format",
@@ -594,18 +582,10 @@ def report(
         raise typer.Exit(code=1)
 
     # Load configuration
-    try:
-        config = load_config(config_path)
-    except (FileNotFoundError, ConfigValidationError) as e:
-        _err(f"Configuration error: {e}")
-        raise typer.Exit(code=1) from None
+    config = _load_config_or_exit(config_path)
 
     # Initialize repository
-    db_path = Path(config.database.path)
-    if not db_path.exists():
-        typer.echo(f"Database not found: {db_path}")
-        typer.echo("Run a scan first to create the database")
-        raise typer.Exit(code=1)
+    db_path = _require_database(config)
 
     repository = DatabaseRepository(db_path)
 
@@ -639,28 +619,14 @@ def report(
 
 @app.command()
 def gui(
-    config_path: Path = typer.Option(
-        ...,
-        "--config",
-        "-c",
-        help="Path to configuration file",
-        exists=True,
-    ),
+    config_path: Path = _config_option(),
 ) -> None:
     """Launch the graphical review and scan-control application."""
-    try:
-        config = load_config(config_path)
-    except (FileNotFoundError, ConfigValidationError) as e:
-        _err(f"Configuration error: {e}")
-        raise typer.Exit(code=1) from None
+    config = _load_config_or_exit(config_path)
 
     # Without this the root logger stays at WARNING and worker diagnostics
     # (sheet render timings etc.) never reach the console
-    setup_logging(
-        config.logging.level,
-        # No configured file = log next to the database so errors persist
-        config.logging.file_path or str(Path(config.database.path).with_suffix(".log")),
-    )
+    _setup_scan_logging(config)
 
     try:
         from akin_video_finder.gui.app import run_gui

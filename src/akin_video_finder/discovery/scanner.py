@@ -170,18 +170,6 @@ class FileScanner:
 
         return not self.matches_exclude_pattern(path)
 
-    def should_recurse_directory(self, path: Path) -> bool:
-        """Determine if discovery should recurse into a directory.
-
-        Args:
-            path: Directory path.
-
-        Returns:
-            True if recursion should continue, False otherwise.
-        """
-        # Don't follow reparse points if not configured to do so
-        return should_follow_link(path, self.follow_symlinks)
-
     def _dir_excluded(self, path: Path) -> bool:
         """Exclude-pattern match for a directory — prunes whole subtrees.
 
@@ -234,9 +222,9 @@ class FileScanner:
         if recursive:
             visited: set[str] = set()
             visited.add(self._resolved_dir_key(root))
-            yield from self._scan_recursive(root, root_id, cancellation_token, visited)
+            yield from self._scan_directory(root, root_id, True, cancellation_token, visited)
         else:
-            yield from self._scan_nonrecursive(root, root_id, cancellation_token)
+            yield from self._scan_directory(root, root_id, False, cancellation_token)
 
     def _resolved_dir_key(self, directory: Path) -> str:
         try:
@@ -250,19 +238,22 @@ class FileScanner:
         self.discovery_errors.append(message)
         logger.warning("Skipping unreadable entry %s", message)
 
-    def _scan_recursive(
+    def _scan_directory(
         self,
         directory: Path,
         root_id: int,
+        recursive: bool,
         cancellation_token: CancellationToken | None = None,
         visited: set[str] | None = None,
     ) -> Iterator[DiscoveredFile]:
-        """Recursively scan a directory.
+        """Scan a directory, descending into subdirectories when recursive.
 
         Args:
             directory: Directory to scan.
             root_id: Root ID.
+            recursive: Whether to scan subdirectories.
             cancellation_token: Optional cancellation token.
+            visited: Resolved directory keys already visited.
 
         Yields:
             DiscoveredFile objects.
@@ -283,18 +274,14 @@ class FileScanner:
                         continue
                     if entry.is_file() and self.should_include_file(entry):
                         yield self._create_discovered_file(entry, root_id)
-                    elif (
-                        entry.is_dir()
-                        and self.should_recurse_directory(entry)
-                        and not self._dir_excluded(entry)
-                    ):
+                    elif recursive and entry.is_dir() and not self._dir_excluded(entry):
                         resolved_key = self._resolved_dir_key(entry)
                         if resolved_key in visited:
                             continue
                         visited.add(resolved_key)
                         try:
-                            yield from self._scan_recursive(
-                                entry, root_id, cancellation_token, visited
+                            yield from self._scan_directory(
+                                entry, root_id, True, cancellation_token, visited
                             )
                         except DiscoveryError as e:
                             # One unreadable subdirectory must not discard the
@@ -312,50 +299,7 @@ class FileScanner:
                 raise DiscoveryError(
                     f"Access denied to directory: {directory}", str(directory)
                 ) from None
-            else:
-                raise DiscoveryError(f"Error scanning directory: {e}", str(directory)) from None
-
-    def _scan_nonrecursive(
-        self,
-        directory: Path,
-        root_id: int,
-        cancellation_token: CancellationToken | None = None,
-    ) -> Iterator[DiscoveredFile]:
-        """Scan a directory without recursion.
-
-        Args:
-            directory: Directory to scan.
-            root_id: Root ID.
-            cancellation_token: Optional cancellation token.
-
-        Yields:
-            DiscoveredFile objects.
-        """
-        try:
-            for entry in directory.iterdir():
-                if cancellation_token:
-                    cancellation_token.wait_if_paused()
-                    if cancellation_token.is_cancelled():
-                        return
-
-                try:
-                    if not self.include_hidden and self._is_hidden_or_system(entry):
-                        continue
-                    if not should_follow_link(entry, self.follow_symlinks):
-                        continue
-                    if entry.is_file() and self.should_include_file(entry):
-                        yield self._create_discovered_file(entry, root_id)
-                except OSError as e:
-                    self._note_discovery_error(entry, e)
-                    continue
-
-        except OSError as e:
-            if is_access_denied_error(e):
-                raise DiscoveryError(
-                    f"Access denied to directory: {directory}", str(directory)
-                ) from None
-            else:
-                raise DiscoveryError(f"Error scanning directory: {e}", str(directory)) from None
+            raise DiscoveryError(f"Error scanning directory: {e}", str(directory)) from None
 
     def _create_discovered_file(self, path: Path, root_id: int) -> DiscoveredFile:
         """Create a DiscoveredFile from a Path.

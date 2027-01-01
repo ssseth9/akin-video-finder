@@ -6,14 +6,21 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtGui import QPalette  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
 
-import akin_video_finder.gui.app as gui_app  # noqa: E402
+from PySide6.QtGui import (
+    QPalette,  # noqa: E402
+)
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
+
 from akin_video_finder.configuration.models import (  # noqa: E402
     AppearanceConfig,
     Config,
     RootConfig,
+)
+from akin_video_finder.gui import (
+    startup,  # noqa: E402
 )
 from akin_video_finder.gui.theme import token  # noqa: E402
 
@@ -28,7 +35,7 @@ def test_light_theme_changes_the_palette_the_tokens_read(qapp):
         roots=[RootConfig(path="C:/videos")],
         appearance=AppearanceConfig(theme="light"),
     )
-    gui_app._apply_appearance(qapp, config)
+    startup._apply_appearance(qapp, config)
 
     assert qapp.palette().color(QPalette.ColorRole.Window).name() == "#f3f3f3"
     assert token("page") == "#f3f3f3"
@@ -40,9 +47,9 @@ def test_high_contrast_replaces_readable_surfaces(qapp):
         roots=[RootConfig(path="C:/videos")],
         appearance=AppearanceConfig(theme="light", high_contrast=True),
     )
-    gui_app._apply_appearance(qapp, config)
+    startup._apply_appearance(qapp, config)
 
     assert token("page") == "#ffffff"
     assert token("text") == "#000000"
 
-    gui_app._apply_appearance(qapp, Config(roots=[RootConfig(path="C:/videos")]))
+    startup._apply_appearance(qapp, Config(roots=[RootConfig(path="C:/videos")]))

@@ -7,11 +7,19 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QDialog  # noqa: E402
+
+from PySide6.QtWidgets import (  # noqa: E402  # noqa: E402
+    QApplication,
+    QDialog,
+    QFileDialog,
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.loader import load_config  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    tools_page,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 
@@ -40,12 +48,12 @@ def test_dialog_adds_and_removes_folders(window, tmp_path, monkeypatch) -> None:
     folder = tmp_path / "Masters"
     folder.mkdir()
     monkeypatch.setattr(
-        gui_app.QFileDialog,
+        QFileDialog,
         "getExistingDirectory",
         staticmethod(lambda *args, **kwargs: str(folder)),
     )
 
-    dialog = gui_app.ProtectedFoldersDialog(window)
+    dialog = tools_page.ProtectedFoldersDialog(window)
     assert dialog._remove_button.isEnabled() is False
     assert dialog._empty_state.isHidden() is False
     assert dialog.list_widget.isHidden() is True
@@ -77,8 +85,8 @@ def test_folder_picker_title_and_start_directory(window, tmp_path, monkeypatch) 
         calls.append(args)
         return str(folder)
 
-    monkeypatch.setattr(gui_app.QFileDialog, "getExistingDirectory", staticmethod(fake_picker))
-    dialog = gui_app.ProtectedFoldersDialog(window)
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", staticmethod(fake_picker))
+    dialog = tools_page.ProtectedFoldersDialog(window)
     dialog._add_folder()
 
     assert calls[0][1] == "Choose folder to protect"
@@ -97,7 +105,7 @@ def test_save_writes_protected_paths(window, tmp_path, monkeypatch) -> None:
         def exec(self):
             return QDialog.DialogCode.Accepted
 
-    monkeypatch.setattr(gui_app, "ProtectedFoldersDialog", AcceptedDialog)
+    monkeypatch.setattr(tools_page, "ProtectedFoldersDialog", AcceptedDialog)
     window._edit_protected_folders()
 
     assert window.config.actions.protected_paths == [str(folder)]
@@ -113,7 +121,7 @@ def test_cancel_leaves_protected_paths_unchanged(window, monkeypatch) -> None:
         def exec(self):
             return QDialog.DialogCode.Rejected
 
-    monkeypatch.setattr(gui_app, "ProtectedFoldersDialog", RejectedDialog)
+    monkeypatch.setattr(tools_page, "ProtectedFoldersDialog", RejectedDialog)
     before = list(window.config.actions.protected_paths)
     window._edit_protected_folders()
 

@@ -17,8 +17,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-import akin_video_finder.gui.app as gui_app  # noqa: E402
-from akin_video_finder.gui.app import SheetLoader  # noqa: E402
+from akin_video_finder.gui import sheet_loader  # noqa: E402
+from akin_video_finder.gui.sheet_loader import SheetLoader  # noqa: E402
 from akin_video_finder.reporting.sheets import sheet_name  # noqa: E402
 
 
@@ -181,7 +181,7 @@ class TestSerializedRendering:
                 active -= 1
             return True
 
-        monkeypatch.setattr(gui_app, "generate_contact_sheet", fake)
+        monkeypatch.setattr(sheet_loader, "generate_contact_sheet", fake)
         loader = SheetLoader(tmp_path / "sheets", "ffmpeg", workers=4)
         ready: list[int] = []
         loader.sheet_ready.connect(lambda fid, path: ready.append(fid))
@@ -227,7 +227,7 @@ class TestSerializedRendering:
             Path(out).write_bytes(b"x")
             return True
 
-        monkeypatch.setattr(gui_app, "generate_contact_sheet", fake)
+        monkeypatch.setattr(sheet_loader, "generate_contact_sheet", fake)
         loader = SheetLoader(tmp_path / "sheets", "ffmpeg", workers=1)
         stuck = self._video(tmp_path, "stuck.mp4")
         good = self._video(tmp_path, "good.mp4")

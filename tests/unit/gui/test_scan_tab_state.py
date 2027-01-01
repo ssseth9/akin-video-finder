@@ -17,11 +17,25 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import subprocess  # noqa: E402
+
 from PySide6.QtCore import QPoint, Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402  # noqa: E402
+    QApplication,
+    QFileDialog,
+    QInputDialog,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    cards,  # noqa: E402
+    layouts,  # noqa: E402
+    widgets,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import (
     DISMISS_REASON_FALSE_POSITIVE,
     DatabaseRepository,
@@ -323,7 +337,7 @@ class TestWindowChrome:
 class TestScanTabLayout:
     def test_the_drop_zone_paints_its_dashed_rectangle(self, make_window, tmp_path):
         win = make_window(_config(tmp_path))
-        zone = win.findChild(gui_app.DropZone)
+        zone = win.findChild(cards.DropZone)
         assert zone is not None
         # A custom QWidget does not paint a QSS background/border without it,
         # which is why the dashed rectangle was missing at first.
@@ -455,10 +469,10 @@ class TestToolsCards:
         win.show()
         win.tabs.setCurrentIndex(3)
         QApplication.processEvents()
-        cards = win.tabs.widget(3).findChildren(gui_app.Card)
+        cards = win.tabs.widget(3).findChildren(widgets.Card)
         assert cards
         for card in cards:
-            labels = card.findChildren(gui_app.WrappedLabel)
+            labels = card.findChildren(widgets.WrappedLabel)
             assert labels
             for label in labels:
                 assert label.height() >= label.heightForWidth(label.width())
@@ -530,7 +544,7 @@ class TestNarrowReviewLayout:
         assert win._review_toolbar_bar.compact is True
         assert win._pair_header_bars
         assert all(bar.compact for bar in win._pair_header_bars)
-        grid = win._pair_boxes[0].findChild(gui_app.CardGrid)
+        grid = win._pair_boxes[0].findChild(layouts.CardGrid)
         assert grid is not None
         assert grid._cols == 1
         assert win.minimumSizeHint().width() <= 786
@@ -543,7 +557,7 @@ class TestNarrowReviewLayout:
         win.resize(1536, 800)
         win.show()
         qapp.processEvents()
-        grid = win._pair_boxes[0].findChild(gui_app.CardGrid)
+        grid = win._pair_boxes[0].findChild(layouts.CardGrid)
         assert grid is not None
         assert grid._cols == 2
         win.resize(786, 700)
@@ -596,7 +610,7 @@ class TestNarrowReviewLayout:
                 if layout.itemAt(i) is not None and layout.itemAt(i).widget() is not None
             }
             assert max(centers) - min(centers) <= 1
-        grid = win._pair_boxes[0].findChild(gui_app.CardGrid)
+        grid = win._pair_boxes[0].findChild(layouts.CardGrid)
         assert grid is not None
         assert grid._cols == 2
 
@@ -645,10 +659,22 @@ class TestEmptyStates:
         QApplication.processEvents()
         win.tabs.setCurrentWidget(win._result_container)
         QApplication.processEvents()
-        state = win.findChild(gui_app.EmptyState)
+        state = win.findChild(widgets.EmptyState)
         icon = state.icon_label
         wanted = icon.pixmap().deviceIndependentSize().toSize()
         assert icon.size() == wanted
+
+    def test_the_empty_state_body_fits_its_wrapped_text(self, make_window, tmp_path):
+        # The wrapped body label was given 28 px for two 16 px lines.
+        win = make_window(_config(tmp_path))
+        win.resize(1536, 803)
+        win.show()
+        QApplication.processEvents()
+        win.tabs.setCurrentWidget(win._result_container)
+        QApplication.processEvents()
+        state = win.findChild(widgets.EmptyState)
+        body = state.body_label
+        assert body.height() >= body.heightForWidth(body.width())
 
     def test_result_hint_when_filters_hide_everything(self, make_window, tmp_path):
         win = make_window(_config(tmp_path), with_pair=True)
@@ -688,7 +714,7 @@ class TestEmptyStates:
         win = make_window(_config(tmp_path))
         calls = []
         monkeypatch.setattr(
-            gui_app.QInputDialog,
+            QInputDialog,
             "getText",
             staticmethod(lambda *args, **kwargs: calls.append(args) or ("", False)),
         )
@@ -725,7 +751,7 @@ class TestEmptyStates:
         assert "Review hidden matches" in [
             b.text() for b in win._result_container.findChildren(QPushButton)
         ]
-        state = win._result_container.findChild(gui_app.EmptyState)
+        state = win._result_container.findChild(widgets.EmptyState)
         first = state.actions_layout.itemAt(0).widget()
         second = state.actions_layout.itemAt(1).widget()
         assert first.text() == "Go to Scan"
@@ -861,15 +887,15 @@ class TestReportExportErrors:
         win = make_window(_config(tmp_path))
         win.scan_id = 1
         monkeypatch.setattr(
-            gui_app.QFileDialog,
+            QFileDialog,
             "getSaveFileName",
             lambda *a, **k: (str(tmp_path / "out.json"), "JSON (*.json)"),
         )
         warnings: list[str] = []
         monkeypatch.setattr(
-            gui_app.QMessageBox, "warning", lambda parent, title, text: warnings.append(text)
+            QMessageBox, "warning", lambda parent, title, text: warnings.append(text)
         )
-        monkeypatch.setattr(gui_app.QMessageBox, "information", lambda *a, **k: None)
+        monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
 
         def boom(repository, scan_id, fmt, config=None):
             raise ValueError("bad evidence")
@@ -896,7 +922,7 @@ class TestRevealInExplorer:
         target = tmp_path / "clip.mp4"
         target.write_bytes(b"x")
         calls: list[object] = []
-        monkeypatch.setattr(gui_app.subprocess, "Popen", lambda *a, **k: calls.append(a[0]))
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: calls.append(a[0]))
 
         win._reveal_log_path(str(target))
 

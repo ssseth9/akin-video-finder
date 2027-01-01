@@ -20,12 +20,25 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint  # noqa: E402
-from PySide6.QtWidgets import QApplication, QScrollArea  # noqa: E402
+
+from PySide6.QtCore import (  # noqa: E402
+    QCoreApplication,
+    QEvent,
+    QPoint,  # noqa: E402
+)
+from PySide6.QtWidgets import (  # noqa: E402  # noqa: E402
+    QApplication,
+    QScrollArea,
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.application.actions import ActionService  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    cards,  # noqa: E402
+    compare_dialog,  # noqa: E402
+    sheet_loader,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 
@@ -49,7 +62,7 @@ def make_window(tmp_path, qapp, monkeypatch):
     """A review page over a database of the given file sizes and pairs."""
     # Rendering contact sheets needs ffmpeg and real videos; the page
     # geometry under test does not depend on the sheet images
-    monkeypatch.setattr(gui_app, "generate_contact_sheet", lambda *a, **k: False)
+    monkeypatch.setattr(sheet_loader, "generate_contact_sheet", lambda *a, **k: False)
     created: list[tuple[object, DatabaseRepository]] = []
 
     def _make(sizes: list[int], pairs: list[tuple[int, int]]):
@@ -100,7 +113,7 @@ def make_window(tmp_path, qapp, monkeypatch):
 
 
 def _boxes(win) -> list:
-    return [box for box in win._pair_boxes if isinstance(box, gui_app.PairBox)]
+    return [box for box in win._pair_boxes if isinstance(box, cards.PairBox)]
 
 
 class TestWhichBoxIsInView:
@@ -110,33 +123,33 @@ class TestWhichBoxIsInView:
         # Three boxes 100 px tall, 20 px apart; a viewport of 100 px at 130
         # starts inside the second box
         spans = [(0, 100), (120, 220), (240, 340)]
-        assert gui_app._first_visible_box(spans, 130, 100) == 1
+        assert compare_dialog._first_visible_box(spans, 130, 100) == 1
 
     def test_a_sliver_of_the_previous_box_does_not_win(self):
         # The viewport starts 5 px inside the first box, so the second box
         # fills almost all of it. The pair being read is the second one;
         # the first is only a leftover edge at the top of the screen.
         spans = [(0, 100), (120, 220), (240, 340)]
-        assert gui_app._first_visible_box(spans, 95, 100) == 1
+        assert compare_dialog._first_visible_box(spans, 95, 100) == 1
 
     def test_the_top_of_the_page_is_the_first_box(self):
         spans = [(0, 100), (120, 220), (240, 340)]
-        assert gui_app._first_visible_box(spans, 0, 100) == 0
+        assert compare_dialog._first_visible_box(spans, 0, 100) == 0
 
     def test_a_viewport_in_the_gap_names_the_next_box(self):
         # The gap between two boxes belongs to neither, but the reader is
         # about to read the one below it — the box above is already gone
         spans = [(0, 100), (120, 220), (240, 340)]
-        assert gui_app._first_visible_box(spans, 105, 10) == 1
+        assert compare_dialog._first_visible_box(spans, 105, 10) == 1
 
     def test_a_viewport_past_the_last_box_names_the_last_box(self):
         # A short page, or a scroll position left over from a longer one:
         # nothing else can be shown
         spans = [(0, 100), (120, 220), (240, 340)]
-        assert gui_app._first_visible_box(spans, 900, 100) == 2
+        assert compare_dialog._first_visible_box(spans, 900, 100) == 2
 
     def test_no_boxes_is_no_answer(self):
-        assert gui_app._first_visible_box([], 0, 100) is None
+        assert compare_dialog._first_visible_box([], 0, 100) is None
 
 
 class TestThePageReportsItsPair:
@@ -184,7 +197,7 @@ class TestTheDialogStartsThere:
         _pump(qapp, 0.2)
         third = win._visible_pairs()[2]
 
-        dialog = gui_app.CompareDialog(win, start_pair=third)
+        dialog = compare_dialog.CompareDialog(win, start_pair=third)
         try:
             assert dialog.index == 2
             assert dialog.pairs[dialog.index] is third
@@ -196,7 +209,7 @@ class TestTheDialogStartsThere:
         win, _ids, _repo = make_window([100, 110], [(0, 1)])
         _pump(qapp, 0.2)
 
-        dialog = gui_app.CompareDialog(win)
+        dialog = compare_dialog.CompareDialog(win)
         try:
             assert dialog.index == 0
         finally:
@@ -213,7 +226,7 @@ class TestTheDialogStartsThere:
         win.apply_decision(hidden["file_a_id"], "keep")
         win._result_hide_decided = True
 
-        dialog = gui_app.CompareDialog(win, start_pair=hidden)
+        dialog = compare_dialog.CompareDialog(win, start_pair=hidden)
         try:
             assert hidden not in dialog.pairs
             assert dialog.index == 0

@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -170,12 +169,7 @@ def discover_video_tools(*, include_package_search: bool = True) -> VideoToolHea
                     found[kind] = str(candidate)
                     break
         # Most distributions keep both binaries in the same bin folder.
-        for kind, sibling in (("ffmpeg", "ffprobe"), ("ffprobe", "ffmpeg")):
-            raw = found[kind]
-            if raw and not found[sibling]:
-                other = _sibling_tool(raw, sibling)
-                if other:
-                    found[sibling] = str(other)
+        _fill_siblings(found)
     if include_package_search and not all(found.values()):
         package_dirs = _winget_package_tool_dirs()
         for kind in ("ffmpeg", "ffprobe"):
@@ -184,12 +178,7 @@ def discover_video_tools(*, include_package_search: bool = True) -> VideoToolHea
             for candidate in package_dirs.get(kind, ()):
                 found[kind] = str(candidate)
                 break
-        for kind, sibling in (("ffmpeg", "ffprobe"), ("ffprobe", "ffmpeg")):
-            raw = found[kind]
-            if raw and not found[sibling]:
-                other = _sibling_tool(raw, sibling)
-                if other:
-                    found[sibling] = str(other)
+        _fill_siblings(found)
 
     return VideoToolHealth(
         ffmpeg=ToolStatus("ffmpeg", "ffmpeg", found["ffmpeg"]),
@@ -256,14 +245,8 @@ def find_tool_in_folder(folder: Path, kind: str) -> str | None:
             return None
     except OSError:
         return None
-    for name in _candidate_file_names()[kind]:
-        candidate = folder / name
-        try:
-            if candidate.is_file():
-                return str(candidate)
-        except OSError:
-            continue
-    return None
+    candidate = _first_existing(folder, _candidate_file_names()[kind])
+    return str(candidate) if candidate else None
 
 
 def install_ffmpeg_with_winget(
@@ -443,16 +426,18 @@ def _first_existing(directory: Path, names: tuple[str, ...]) -> Path | None:
     return None
 
 
+def _fill_siblings(found: dict[str, str | None]) -> None:
+    """Find the other tool next to one already found — distributions pair them."""
+    for kind, sibling in (("ffmpeg", "ffprobe"), ("ffprobe", "ffmpeg")):
+        raw = found[kind]
+        if raw and not found[sibling]:
+            other = _sibling_tool(raw, sibling)
+            if other:
+                found[sibling] = str(other)
+
+
 def _sibling_tool(path: str, kind: str) -> Path | None:
-    folder = Path(path).parent
-    for name in _candidate_file_names()[kind]:
-        sibling = folder / name
-        try:
-            if sibling.is_file():
-                return sibling
-        except OSError:
-            continue
-    return None
+    return _first_existing(Path(path).parent, _candidate_file_names()[kind])
 
 
 def _winget_package_tool_dirs() -> dict[str, list[Path]]:
@@ -483,14 +468,3 @@ def _winget_package_tool_dirs() -> dict[str, list[Path]]:
             except OSError:
                 continue
     return results
-
-
-def is_bundled_temp_path(path: str) -> bool:
-    """True when a path points into PyInstaller's temporary extraction dir."""
-    meipass = getattr(sys, "_MEIPASS", None)
-    if not meipass:
-        return False
-    try:
-        return Path(path).resolve(strict=False).is_relative_to(Path(meipass).resolve(strict=False))
-    except OSError:
-        return False

@@ -19,10 +19,17 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    review_page,  # noqa: E402
+    sheet_loader,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 
@@ -42,7 +49,7 @@ def _make_window(tmp_path, monkeypatch, pair_count: int):
         calls.append(str(args[0]))
         return True
 
-    monkeypatch.setattr(gui_app, "generate_contact_sheet", fake_sheet)
+    monkeypatch.setattr(sheet_loader, "generate_contact_sheet", fake_sheet)
 
     cfg = Config(roots=[RootConfig(path=str(tmp_path))])
     cfg = replace(cfg, reporting=replace(cfg.reporting, output_directory=str(tmp_path / "reports")))
@@ -157,7 +164,7 @@ class TestPreviewPhase:
 
     def test_the_gate_is_one_page_not_the_library(self, window_many, monkeypatch):
         win, _repo, _calls = window_many
-        monkeypatch.setattr(gui_app, "RESULT_PAGE_SIZE", 2)
+        monkeypatch.setattr(review_page, "RESULT_PAGE_SIZE", 2)
         win._prefetch_result_sheets()
 
         # Two pairs fit the page; all four files are queued for the gate

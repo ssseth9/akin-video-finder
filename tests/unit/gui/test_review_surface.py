@@ -8,15 +8,36 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+
 from PySide6.QtCore import QSize, QSizeF, Qt  # noqa: E402
-from PySide6.QtGui import QColor, QFont, QImage, QPainter  # noqa: E402
+from PySide6.QtGui import (  # noqa: E402
+    QColor,
+    QFont,
+    QImage,
+    QPainter,
+    QShortcut,  # noqa: E402
+)
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402  # noqa: E402
+    QApplication,
+    QLabel,
+    QPushButton,
+    QWidget,
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 import akin_video_finder.gui.widgets as gui_widgets  # noqa: E402
+from akin_video_finder.application.actions import ActionService  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
 from akin_video_finder.core.models import ProbeStatus  # noqa: E402
+from akin_video_finder.gui import (
+    cards,  # noqa: E402
+    compare_dialog,  # noqa: E402
+    dialogs,  # noqa: E402
+    formatting,  # noqa: E402
+    frame_overlay,  # noqa: E402
+    sheet_loader,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import (  # noqa: E402
     DISMISS_REASON_FALSE_POSITIVE,
     DISMISS_REASON_KEEP_DUPLICATES,
@@ -32,7 +53,7 @@ def qapp():
 @pytest.fixture()
 def review(tmp_path, qapp, monkeypatch):
     """One POSSIBLE pair with evidence and real probe metrics."""
-    monkeypatch.setattr(gui_app, "generate_contact_sheet", lambda *a, **k: False)
+    monkeypatch.setattr(sheet_loader, "generate_contact_sheet", lambda *a, **k: False)
     cfg = Config(roots=[RootConfig(path=str(tmp_path))])
     repo = DatabaseRepository(tmp_path / "v.db")
     scan_id = repo.create_scan("test")
@@ -98,7 +119,7 @@ def review(tmp_path, qapp, monkeypatch):
 
 def _labels(widget) -> list[str]:
     return [
-        label.full_text() if isinstance(label, gui_app.ElidedLabel) else label.text()
+        label.full_text() if isinstance(label, cards.ElidedLabel) else label.text()
         for label in widget.findChildren(QLabel)
     ]
 
@@ -121,7 +142,7 @@ def test_compare_pairs_is_the_primary_action(review) -> None:
 
 def test_the_details_dialog_keeps_the_raw_values(review) -> None:
     win, _repo, _ids = review
-    dialog = gui_app.PairDetailsDialog(win, win.all_pairs[0])
+    dialog = dialogs.PairDetailsDialog(win, win.all_pairs[0])
     dialog.show()
     QApplication.processEvents()
     texts = " ".join(_labels(dialog))
@@ -237,10 +258,7 @@ def test_hiding_a_pair_offers_undo_and_undo_restores_it(review) -> None:
 
 def test_the_results_page_binds_undo_but_not_ignore(review) -> None:
     win, _repo, _ids = review
-    keys = {
-        shortcut.key().toString()
-        for shortcut in win._result_container.findChildren(gui_app.QShortcut)
-    }
+    keys = {shortcut.key().toString() for shortcut in win._result_container.findChildren(QShortcut)}
     assert "U" in keys
     assert "I" not in keys
 
@@ -250,14 +268,14 @@ def test_a_certain_match_turns_the_whole_confidence_marker_green(review) -> None
     win.all_pairs[0]["match_fraction"] = 1.0
     win._rebuild_review_tabs()
     box = win._pair_boxes[0]
-    confidence = gui_app._match_color(1.0, win.config.matching.possible_threshold)
+    confidence = formatting._match_color(1.0, win.config.matching.possible_threshold)
     pill = box.findChild(QLabel, "confidencePill")
     dot = box.findChild(QLabel, "confidenceDot")
     halo = box.findChild(QLabel, "confidenceDotHalo")
     assert pill is not None and dot is not None and halo is not None
     assert confidence in pill.styleSheet()
     assert confidence in dot.styleSheet()
-    assert gui_app._with_alpha(confidence, 0.13) in halo.styleSheet()
+    assert formatting._with_alpha(confidence, 0.13) in halo.styleSheet()
 
 
 def test_pair_details_names_the_classification_in_badge_words(review) -> None:
@@ -266,7 +284,7 @@ def test_pair_details_names_the_classification_in_badge_words(review) -> None:
     comparison = dict(win.all_pairs[0])
     comparison["classification"] = "VERY_LIKELY"
 
-    dialog = gui_app.PairDetailsDialog(win, comparison)
+    dialog = dialogs.PairDetailsDialog(win, comparison)
     try:
         texts = [label.text() for label in dialog.findChildren(QLabel)]
         assert "Very likely duplicate" in texts
@@ -286,13 +304,13 @@ def test_strictness_midpoint_is_the_untouched_default() -> None:
     from akin_video_finder.configuration.models import MatchingConfig
 
     defaults = MatchingConfig()
-    fields = gui_app._strictness_fields(50)
+    fields = formatting._strictness_fields(50)
     for key, value in fields.items():
         assert value == getattr(defaults, key), key
     # The measured ends are untouched
     assert fields["frame_match_max_distance"] == 0.1
-    assert gui_app._strictness_fields(0)["frame_match_max_distance"] == 0.15
-    assert gui_app._strictness_fields(100)["frame_match_max_distance"] == 0.06
+    assert formatting._strictness_fields(0)["frame_match_max_distance"] == 0.15
+    assert formatting._strictness_fields(100)["frame_match_max_distance"] == 0.06
 
 
 def test_removing_copies_does_not_auto_keep_the_shared_copy(review, tmp_path) -> None:
@@ -336,9 +354,9 @@ def test_legacy_all_removed_set_is_called_out_in_actions(review, tmp_path, monke
         total_bytes=3_000_000,
         skipped=[],
     )
-    monkeypatch.setattr(gui_app.ActionService, "plan_removals", lambda self, scan_id: plan)
+    monkeypatch.setattr(ActionService, "plan_removals", lambda self, scan_id: plan)
 
-    dialog = gui_app.ActionsDialog(win)
+    dialog = dialogs.ActionsDialog(win)
     try:
         texts = " ".join(_labels(dialog))
         assert "every copy of 1 video" in texts
@@ -386,7 +404,7 @@ def test_the_mark_button_is_bold_and_compare_shows_its_key(review) -> None:
     card = win.cards[ids[0]][0]
     assert "font-weight:600" in card.remove_button.styleSheet()
 
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         left, right = dialog._dialog_cards
         left_faces = [label.text() for label in left.remove_button.findChildren(QLabel)]
@@ -433,7 +451,7 @@ def test_marked_buttons_say_undo_mark(review) -> None:
     card._decide(None)
     assert card.remove_button.text() == "Mark for removal"
 
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         left, _right = dialog._dialog_cards
         dialog._remove_side(0)
@@ -451,7 +469,7 @@ def test_marked_buttons_say_undo_mark(review) -> None:
 def test_compare_uses_one_key_per_copy(review) -> None:
     """F and G name their copy, so neither depends on where focus sits."""
     win, _repo, _ids = review
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         left, right = dialog._dialog_cards
         left_cap = next(w for w in left.remove_button.findChildren(gui_widgets.Keycap))
@@ -521,14 +539,13 @@ def test_a_double_click_on_remove_does_not_cancel_the_decision(review) -> None:
 
 def test_compare_replaces_ignore_with_both_hide_reasons(review) -> None:
     win, _repo, _ids = review
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
-        keys = {shortcut.key().toString() for shortcut in dialog.findChildren(gui_app.QShortcut)}
+        keys = {shortcut.key().toString() for shortcut in dialog.findChildren(QShortcut)}
         assert {"1", "2", "F", "G", "M", "C"} <= keys
         assert "I" not in keys
         shortcuts = {
-            shortcut.key().toString(): shortcut
-            for shortcut in dialog.findChildren(gui_app.QShortcut)
+            shortcut.key().toString(): shortcut for shortcut in dialog.findChildren(QShortcut)
         }
         assert not shortcuts["F"].autoRepeat()
         assert not shortcuts["G"].autoRepeat()
@@ -542,7 +559,7 @@ def test_compare_replaces_ignore_with_both_hide_reasons(review) -> None:
 def test_compare_marked_files_follows_the_marks(review) -> None:
     """The route to removal is visible exactly while there is something to act on."""
     win, _repo, _ids = review
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         assert not dialog.marked_button.isEnabled()
 
@@ -562,7 +579,7 @@ def test_compare_marked_files_opens_the_actions_dialog(review, qapp) -> None:
     win, _repo, _ids = review
     opened: list[bool] = []
     win._show_actions_dialog = lambda: opened.append(True)
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         dialog._remove_side(0)
 
@@ -578,7 +595,7 @@ def test_compare_marked_files_opens_the_actions_dialog(review, qapp) -> None:
 
 def test_compare_g_marks_the_right_copy(review) -> None:
     win, _repo, ids = review
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         dialog._remove_side(1)
 
@@ -592,7 +609,7 @@ def test_compare_g_marks_the_right_copy(review) -> None:
 
 def test_compare_keys_toggle_from_the_keyboard(review, qapp) -> None:
     win, _repo, _ids = review
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         dialog.show()
         qapp.processEvents()
@@ -615,7 +632,7 @@ def test_compare_keys_toggle_from_the_keyboard(review, qapp) -> None:
 def test_compare_undo_takes_back_a_card_button_mark(review) -> None:
     """C works the same whether the mark came from F/G or the card's button."""
     win, _repo, _ids = review
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         fid = dialog._file_ids[0]
         dialog._dialog_cards[0].remove_button.click()
@@ -634,7 +651,7 @@ def test_compare_undo_takes_back_a_card_button_mark(review) -> None:
 
 def test_compare_undo_with_nothing_to_undo_says_so(review) -> None:
     win, _repo, _ids = review
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         dialog._undo_last()
         assert dialog.status_label.text() == "Nothing to undo"
@@ -646,7 +663,7 @@ def test_compare_undo_with_nothing_to_undo_says_so(review) -> None:
 def test_compare_navigation_says_which_pair_is_on_screen(review) -> None:
     """Identical neighbours make a successful → look like a missed click."""
     win, _repo, _ids = review
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         dialog._move(1)
         assert dialog.status_label.text() == "Pair 1 of 1"
@@ -657,7 +674,7 @@ def test_compare_navigation_says_which_pair_is_on_screen(review) -> None:
 
 def test_compare_evidence_strip_names_itself(review) -> None:
     win, _repo, _ids = review
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         assert dialog.evidence_title.text() == "Why this pair"
         assert "38 of 48 sampled frames matched" in dialog.evidence_label.text()
@@ -668,7 +685,7 @@ def test_compare_evidence_strip_names_itself(review) -> None:
 
 def test_compare_empty_state_reports_the_run(review) -> None:
     win, _repo, _ids = review
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     dialog._hide(DISMISS_REASON_KEEP_DUPLICATES)
     assert dialog._stack.currentWidget() is dialog._empty
     body = dialog._empty.body_label.text()
@@ -687,7 +704,7 @@ def test_compare_empty_state_reports_the_run(review) -> None:
 
 def test_compare_empty_state_returns_to_scan(review, qapp) -> None:
     win, _repo, _ids = review
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     dialog._hide(DISMISS_REASON_KEEP_DUPLICATES)
     win.tabs.setCurrentWidget(win._result_container)
     button = next(b for b in dialog._empty.findChildren(QPushButton) if b.text() == "Go to Scan")
@@ -710,7 +727,7 @@ def test_compare_opens_window_modal_so_the_frame_overlay_can_take_focus(
         seen.append(dialog.windowModality())
         return 0
 
-    monkeypatch.setattr(gui_app.CompareDialog, "exec", fake_exec)
+    monkeypatch.setattr(compare_dialog.CompareDialog, "exec", fake_exec)
     win._show_compare()
 
     assert seen == [Qt.WindowModality.WindowModal]
@@ -718,14 +735,14 @@ def test_compare_opens_window_modal_so_the_frame_overlay_can_take_focus(
 
 def test_a_compare_card_frame_opens_the_overlay_over_the_main_window(review, monkeypatch) -> None:
     win, _repo, _ids = review
-    monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: b"")
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    monkeypatch.setattr(frame_overlay, "extract_frame_png", lambda *args, **kwargs: b"")
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     dialog.show()
     QApplication.processEvents()
     try:
         dialog._dialog_cards[0].frame_requested.emit(1.0)
         QApplication.processEvents()
-        overlay = next(o for o in gui_app._FRAME_OVERLAYS if o.isVisible() and o._host is win)
+        overlay = next(o for o in frame_overlay._FRAME_OVERLAYS if o.isVisible() and o._host is win)
         assert overlay._cover is dialog
         overlay.close()
         QApplication.processEvents()
@@ -737,7 +754,7 @@ def test_a_compare_card_frame_opens_the_overlay_over_the_main_window(review, mon
 def test_compare_dialog_blurs_the_page_behind_it(review) -> None:
     win, _repo, _ids = review
     win.show()
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         dialog.show()
         assert dialog._backdrop is not None
@@ -816,7 +833,7 @@ def test_a_loaded_legacy_keep_stays_half_decided(review) -> None:
 
 def test_compare_hides_the_pair_with_the_chosen_reason(review) -> None:
     win, repo, _ids = review
-    dialog = gui_app.CompareDialog(win, start_pair=win.all_pairs[0])
+    dialog = compare_dialog.CompareDialog(win, start_pair=win.all_pairs[0])
     try:
         dialog._hide(DISMISS_REASON_FALSE_POSITIVE)
 

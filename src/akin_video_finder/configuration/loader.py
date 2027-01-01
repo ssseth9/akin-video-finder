@@ -4,6 +4,7 @@ import logging
 import re
 import sys
 import tomllib
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -118,6 +119,21 @@ def load_config(config_path: Path) -> Config:
     )
 
 
+def _warn_unknown(section: str, data: Mapping[str, Any], allowed: set[str]) -> None:
+    """Log one warning for each key the section does not recognize."""
+    for key in data:
+        if key not in allowed:
+            logger.warning("Unknown %s key: %s", section, key)
+
+
+def _table(data: Mapping[str, Any], name: str) -> dict[str, Any]:
+    """Return a config table, or raise if the value is not a dictionary."""
+    value = data.get(name, {})
+    if not isinstance(value, dict):
+        raise ValueError(f"'{name}' must be a dictionary")
+    return value
+
+
 def _resolve_tool(path: str) -> str:
     """Prefer a bundled binary in the frozen build over a PATH name."""
     if path not in ("ffmpeg", "ffprobe"):
@@ -161,9 +177,7 @@ def _parse_config(data: dict[str, Any]) -> Config:
         "actions",
         "appearance",
     }
-    for key in data:
-        if key not in known_top_level:
-            logger.warning("Unknown configuration key: %s", key)
+    _warn_unknown("configuration", data, known_top_level)
 
     roots_data = data.get("roots", [])
     if not isinstance(roots_data, list):
@@ -173,9 +187,7 @@ def _parse_config(data: dict[str, Any]) -> Config:
     for i, root_data in enumerate(roots_data):
         if not isinstance(root_data, dict):
             raise ValueError(f"Root {i} must be a dictionary")
-        for key in root_data:
-            if key not in {"path", "recursive"}:
-                logger.warning("Unknown root key: %s", key)
+        _warn_unknown("root", root_data, {"path", "recursive"})
         path = root_data.get("path")
         if not path or not isinstance(path, str):
             raise ValueError(f"Root {i} must have a 'path' string")
@@ -234,12 +246,8 @@ def _parse_config(data: dict[str, Any]) -> Config:
         raise ValueError("'include_hidden' must be a boolean")
 
     # Parse logging config
-    logging_data = data.get("logging", {})
-    if not isinstance(logging_data, dict):
-        raise ValueError("'logging' must be a dictionary")
-    for key in logging_data:
-        if key not in {"level", "file"}:
-            logger.warning("Unknown logging key: %s", key)
+    logging_data = _table(data, "logging")
+    _warn_unknown("logging", logging_data, {"level", "file"})
     logging_level = logging_data.get("level", "INFO")
     valid_levels = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
     if logging_level not in valid_levels:
@@ -250,12 +258,12 @@ def _parse_config(data: dict[str, Any]) -> Config:
     logging_config = LoggingConfig(level=logging_level, file_path=logging_file)
 
     # Parse FFprobe config
-    ffprobe_data = data.get("ffprobe", {})
-    if not isinstance(ffprobe_data, dict):
-        raise ValueError("'ffprobe' must be a dictionary")
-    for key in ffprobe_data:
-        if key not in {"executable_path", "timeout_seconds", "worker_count", "max_stderr_bytes"}:
-            logger.warning("Unknown ffprobe key: %s", key)
+    ffprobe_data = _table(data, "ffprobe")
+    _warn_unknown(
+        "ffprobe",
+        ffprobe_data,
+        {"executable_path", "timeout_seconds", "worker_count", "max_stderr_bytes"},
+    )
     ffprobe_path = ffprobe_data.get("executable_path", "ffprobe")
     if not isinstance(ffprobe_path, str):
         raise ValueError("'ffprobe.executable_path' must be a string")
@@ -276,24 +284,20 @@ def _parse_config(data: dict[str, Any]) -> Config:
     )
 
     # Parse database config
-    database_data = data.get("database", {})
-    if not isinstance(database_data, dict):
-        raise ValueError("'database' must be a dictionary")
-    for key in database_data:
-        if key != "path":
-            logger.warning("Unknown database key: %s", key)
+    database_data = _table(data, "database")
+    _warn_unknown("database", database_data, {"path"})
     database_path = database_data.get("path", "akin_video_finder.db")
     if not isinstance(database_path, str):
         raise ValueError("'database.path' must be a string")
     database_config = DatabaseConfig(path=database_path)
 
     # Parse reporting config
-    reporting_data = data.get("reporting", {})
-    if not isinstance(reporting_data, dict):
-        raise ValueError("'reporting' must be a dictionary")
-    for key in reporting_data:
-        if key not in {"output_directory", "review_min_duration_ratio"}:
-            logger.warning("Unknown reporting key: %s", key)
+    reporting_data = _table(data, "reporting")
+    _warn_unknown(
+        "reporting",
+        reporting_data,
+        {"output_directory", "review_min_duration_ratio"},
+    )
     reporting_dir = reporting_data.get("output_directory", "reports")
     if not isinstance(reporting_dir, str):
         raise ValueError("'reporting.output_directory' must be a string")
@@ -306,9 +310,7 @@ def _parse_config(data: dict[str, Any]) -> Config:
     )
 
     # Parse matching config
-    matching_data = data.get("matching", {})
-    if not isinstance(matching_data, dict):
-        raise ValueError("'matching' must be a dictionary")
+    matching_data = _table(data, "matching")
 
     matching_kwargs: dict[str, Any] = {}
     for key, value in matching_data.items():
@@ -340,9 +342,7 @@ def _parse_config(data: dict[str, Any]) -> Config:
     )
 
     # Parse keeper preferences
-    keeper_data = data.get("keeper", {})
-    if not isinstance(keeper_data, dict):
-        raise ValueError("'keeper' must be a dictionary")
+    keeper_data = _table(data, "keeper")
     keeper_kwargs: dict[str, Any] = {}
     for key, value in keeper_data.items():
         if key in ("preferred_extensions", "preferred_path_keywords"):
@@ -364,12 +364,8 @@ def _parse_config(data: dict[str, Any]) -> Config:
         ]
     keeper_config = KeeperConfig(**keeper_kwargs)
 
-    actions_data = data.get("actions", {})
-    if not isinstance(actions_data, dict):
-        raise ValueError("'actions' must be a dictionary")
-    for key in actions_data:
-        if key != "protected_paths":
-            logger.warning("Unknown actions key: %s", key)
+    actions_data = _table(data, "actions")
+    _warn_unknown("actions", actions_data, {"protected_paths"})
     protected_paths = actions_data.get("protected_paths", [])
     if not isinstance(protected_paths, list) or not all(
         isinstance(path, str) for path in protected_paths
@@ -377,12 +373,12 @@ def _parse_config(data: dict[str, Any]) -> Config:
         raise ValueError("'actions.protected_paths' must be a list of strings")
     actions_config = ActionsConfig(protected_paths=list(protected_paths))
 
-    appearance_data = data.get("appearance", {})
-    if not isinstance(appearance_data, dict):
-        raise ValueError("'appearance' must be a dictionary")
-    for key in appearance_data:
-        if key not in {"theme", "scale", "reduce_motion", "high_contrast"}:
-            logger.warning("Unknown appearance key: %s", key)
+    appearance_data = _table(data, "appearance")
+    _warn_unknown(
+        "appearance",
+        appearance_data,
+        {"theme", "scale", "reduce_motion", "high_contrast"},
+    )
     theme_value = appearance_data.get("theme", "system")
     if not isinstance(theme_value, str):
         raise ValueError("'appearance.theme' must be system, light, or dark")

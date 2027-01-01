@@ -11,12 +11,19 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, Qt  # noqa: E402
-from PySide6.QtGui import QColor, QImage  # noqa: E402
+from PySide6.QtGui import (  # noqa: E402
+    QColor,
+    QImage,  # noqa: E402
+)
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
 
-import akin_video_finder.gui.app as gui_app  # noqa: E402
+from akin_video_finder.gui import (
+    cards,  # noqa: E402
+    frame_overlay,  # noqa: E402
+)
 
 
 @pytest.fixture()
@@ -33,7 +40,7 @@ def _png(tmp_path: Path) -> bytes:
 
 
 def test_a_tile_click_maps_to_its_grid_cell(qapp):
-    view = gui_app.SheetView()
+    view = cards.SheetView()
     view.resize(400, 300)
     seen: list[int] = []
     view.tile_clicked.connect(seen.append)
@@ -46,11 +53,11 @@ def test_a_tile_click_maps_to_its_grid_cell(qapp):
 
 def test_the_overlay_loads_both_frames(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
-    monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
+    monkeypatch.setattr(frame_overlay, "extract_frame_png", lambda *args, **kwargs: png)
     parent = QWidget()
     parent.resize(800, 600)
     parent.show()
-    overlay = gui_app.FrameOverlay(
+    overlay = frame_overlay.FrameOverlay(
         parent,
         Path("C:/videos/a.mp4"),
         Path("C:/videos/b.mp4"),
@@ -70,9 +77,9 @@ def test_the_overlay_loads_both_frames(qapp, tmp_path, monkeypatch):
 
 def test_the_wheel_zooms_both_frames_together(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
-    monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
+    monkeypatch.setattr(frame_overlay, "extract_frame_png", lambda *args, **kwargs: png)
     parent = QWidget()
-    overlay = gui_app.FrameOverlay(parent, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
+    overlay = frame_overlay.FrameOverlay(parent, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
     overlay._loader.wait(2000)
     qapp.processEvents()
 
@@ -92,9 +99,9 @@ def test_the_wheel_zooms_both_frames_together(qapp, tmp_path, monkeypatch):
 
 def test_a_left_click_outside_the_frames_closes_the_overlay(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
-    monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
+    monkeypatch.setattr(frame_overlay, "extract_frame_png", lambda *args, **kwargs: png)
     parent = QWidget()
-    overlay = gui_app.FrameOverlay(parent, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
+    overlay = frame_overlay.FrameOverlay(parent, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
     overlay._loader.wait(2000)
     qapp.processEvents()
     overlay.resize(800, 600)
@@ -111,9 +118,9 @@ def test_a_left_click_outside_the_frames_closes_the_overlay(qapp, tmp_path, monk
 
 def test_a_left_press_on_a_frame_starts_dragging_not_closing(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
-    monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
+    monkeypatch.setattr(frame_overlay, "extract_frame_png", lambda *args, **kwargs: png)
     parent = QWidget()
-    overlay = gui_app.FrameOverlay(parent, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
+    overlay = frame_overlay.FrameOverlay(parent, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
     overlay._loader.wait(2000)
     qapp.processEvents()
     overlay.resize(800, 600)
@@ -142,32 +149,32 @@ def test_closing_while_frames_load_keeps_the_loader_alive(qapp, tmp_path, monkey
         release.wait(2)
         return None
 
-    monkeypatch.setattr(gui_app, "extract_frame_png", slow)
+    monkeypatch.setattr(frame_overlay, "extract_frame_png", slow)
     parent = QWidget()
-    overlay = gui_app.FrameOverlay(parent, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
+    overlay = frame_overlay.FrameOverlay(parent, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
     loader = overlay._loader
     assert started.wait(1)
     overlay.close()
     qapp.processEvents()
 
     # The overlay is delete-on-close, but the running QThread must outlive it.
-    assert loader in gui_app._FRAME_LOADERS
+    assert loader in frame_overlay._FRAME_LOADERS
 
     release.set()
     assert loader.wait(2000)
     qapp.processEvents()
-    assert loader not in gui_app._FRAME_LOADERS
+    assert loader not in frame_overlay._FRAME_LOADERS
     parent.close()
 
 
 def test_the_overlay_is_an_opaque_top_level_window_above_its_host(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
-    monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
+    monkeypatch.setattr(frame_overlay, "extract_frame_png", lambda *args, **kwargs: png)
     host = QWidget()
     host.resize(400, 300)
     host.setStyleSheet("background: #ffffff;")
     host.show()
-    overlay = gui_app.FrameOverlay(host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
+    overlay = frame_overlay.FrameOverlay(host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
     overlay.show()
     qapp.processEvents()
     try:
@@ -189,15 +196,15 @@ def test_the_overlay_is_an_opaque_top_level_window_above_its_host(qapp, tmp_path
 
 def test_the_overlay_stays_alive_when_its_caller_drops_the_reference(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
-    monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
+    monkeypatch.setattr(frame_overlay, "extract_frame_png", lambda *args, **kwargs: png)
     host = QWidget()
     host.resize(400, 300)
     host.show()
-    overlay = gui_app.FrameOverlay(host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
+    overlay = frame_overlay.FrameOverlay(host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
     overlay.show()
     qapp.processEvents()
     reference = weakref.ref(overlay)
-    assert overlay in gui_app._FRAME_OVERLAYS
+    assert overlay in frame_overlay._FRAME_OVERLAYS
     del overlay
     gc.collect()
     qapp.processEvents()
@@ -206,13 +213,13 @@ def test_the_overlay_stays_alive_when_its_caller_drops_the_reference(qapp, tmp_p
     assert live.isVisible()
     live.close()
     qapp.processEvents()
-    assert live not in gui_app._FRAME_OVERLAYS
+    assert live not in frame_overlay._FRAME_OVERLAYS
     host.close()
 
 
 def test_the_overlay_covers_the_host_and_the_extra_window(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
-    monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
+    monkeypatch.setattr(frame_overlay, "extract_frame_png", lambda *args, **kwargs: png)
     host = QWidget()
     host.resize(400, 300)
     host.move(10, 10)
@@ -222,7 +229,9 @@ def test_the_overlay_covers_the_host_and_the_extra_window(qapp, tmp_path, monkey
     cover.resize(300, 220)
     cover.move(80, 90)
     cover.show()
-    overlay = gui_app.FrameOverlay(host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg", cover=cover)
+    overlay = frame_overlay.FrameOverlay(
+        host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg", cover=cover
+    )
     overlay.show()
     qapp.processEvents()
     try:
@@ -239,12 +248,12 @@ def test_the_overlay_covers_the_host_and_the_extra_window(qapp, tmp_path, monkey
 
 def test_the_overlay_stays_full_screen_when_its_host_moves_or_resizes(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
-    monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
+    monkeypatch.setattr(frame_overlay, "extract_frame_png", lambda *args, **kwargs: png)
     host = QWidget()
     host.resize(400, 300)
     host.move(40, 50)
     host.show()
-    overlay = gui_app.FrameOverlay(host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
+    overlay = frame_overlay.FrameOverlay(host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
     overlay.show()
     qapp.processEvents()
     try:
@@ -263,11 +272,11 @@ def test_the_overlay_stays_full_screen_when_its_host_moves_or_resizes(qapp, tmp_
 
 def test_destroying_the_host_closes_the_overlay(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
-    monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
+    monkeypatch.setattr(frame_overlay, "extract_frame_png", lambda *args, **kwargs: png)
     host = QWidget()
     host.resize(400, 300)
     host.show()
-    overlay = gui_app.FrameOverlay(host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
+    overlay = frame_overlay.FrameOverlay(host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
     overlay.show()
     qapp.processEvents()
     host.deleteLater()
@@ -278,7 +287,7 @@ def test_destroying_the_host_closes_the_overlay(qapp, tmp_path, monkeypatch):
 
 def test_keys_sent_to_the_host_are_handled_by_the_overlay(qapp, tmp_path, monkeypatch):
     png = _png(tmp_path)
-    monkeypatch.setattr(gui_app, "extract_frame_png", lambda *args, **kwargs: png)
+    monkeypatch.setattr(frame_overlay, "extract_frame_png", lambda *args, **kwargs: png)
     seen: list[int] = []
 
     class Host(QWidget):
@@ -289,7 +298,7 @@ def test_keys_sent_to_the_host_are_handled_by_the_overlay(qapp, tmp_path, monkey
     host = Host()
     host.resize(400, 300)
     host.show()
-    overlay = gui_app.FrameOverlay(host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
+    overlay = frame_overlay.FrameOverlay(host, Path("a.mp4"), Path("b.mp4"), 1.0, "ffmpeg")
     overlay.show()
     qapp.processEvents()
     try:

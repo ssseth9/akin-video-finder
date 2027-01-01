@@ -13,11 +13,18 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+import time  # noqa: E402
+
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
 from akin_video_finder.core.models import ProgressEvent  # noqa: E402
+from akin_video_finder.gui import (
+    scan_run,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 
@@ -111,7 +118,7 @@ class TestCurrentFile:
     def test_a_fast_phase_repaints_a_few_times_a_second_at_most(self, window, monkeypatch):
         win = window()
         clock = [1_000.0]
-        monkeypatch.setattr(gui_app.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         win._on_scan_progress(_event("fingerprinting", 1, 100, "P:/v/a.mp4"))
         assert win.current_file_label.full_text() == "a.mp4"
         # Fingerprinting emits an event per file — 200 a second is a blur
@@ -123,7 +130,7 @@ class TestCurrentFile:
         assert win.current_file_label.full_text() == "c.mp4"
 
     def test_the_line_appears_when_a_scan_starts(self, window, monkeypatch):
-        monkeypatch.setattr(gui_app, "ScanWorker", _FakeWorker)
+        monkeypatch.setattr(scan_run, "ScanWorker", _FakeWorker)
         win = window()
         assert win.current_file_label.isHidden()
         win._start_scan()

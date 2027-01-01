@@ -15,10 +15,19 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
+
+from PySide6.QtWidgets import (  # noqa: E402  # noqa: E402
+    QApplication,
+    QLabel,
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    cards,  # noqa: E402
+    compare_dialog,  # noqa: E402
+    sheet_loader,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 IDENTICAL = "Identical"
@@ -42,7 +51,7 @@ def _build(
     tmp_path, monkeypatch, classification: str, sizes: tuple[int, int]
 ) -> tuple[gui_app.MainWindow, DatabaseRepository, list[int]]:
     """A MainWindow over one reviewable pair, with contact sheets stubbed out."""
-    monkeypatch.setattr(gui_app, "generate_contact_sheet", lambda *a, **k: False)
+    monkeypatch.setattr(sheet_loader, "generate_contact_sheet", lambda *a, **k: False)
 
     cfg = Config(roots=[RootConfig(path=str(tmp_path))])
     cfg = replace(cfg, reporting=replace(cfg.reporting, output_directory=str(tmp_path / "reports")))
@@ -92,7 +101,7 @@ def make_window(tmp_path, qapp, monkeypatch):
         repo.close()
 
 
-def _cards(win, ids: list[int]) -> list[gui_app.FileCard]:
+def _cards(win, ids: list[int]) -> list[cards.FileCard]:
     """The Result-grid card for each file of the pair, in id order."""
     cards = []
     for fid in ids:
@@ -101,7 +110,7 @@ def _cards(win, ids: list[int]) -> list[gui_app.FileCard]:
     return cards
 
 
-def _label_texts(card: gui_app.FileCard) -> list[str]:
+def _label_texts(card: cards.FileCard) -> list[str]:
     return [label.text() for label in card.findChildren(QLabel)]
 
 
@@ -180,7 +189,7 @@ def test_compare_dialog_labels_both_sides(make_window, qapp):
     # The Compare window ranks through the same method, so it must not name
     # a keeper for an identical pair either
     win, _ids = make_window("EXACT", (1_000_000, 1_000_000))
-    dialog = gui_app.CompareDialog(win)
+    dialog = compare_dialog.CompareDialog(win)
     try:
         dialog.show()
         _pump(qapp, 0.4)
@@ -241,7 +250,7 @@ def test_reason_lines_become_the_card_tooltip(make_window, qapp):
     fa = win.files[ids[0]]
     reasons = ["lower resolution (1280x720 vs 1920x1080)", "older codec (wmv3 vs h264)"]
 
-    card = gui_app.FileCard(win, fa, None, [(fa, None)], False, reasons)
+    card = cards.FileCard(win, fa, None, [(fa, None)], False, reasons)
     try:
         texts = _label_texts(card)
         assert not any("lower resolution" in text for text in texts)

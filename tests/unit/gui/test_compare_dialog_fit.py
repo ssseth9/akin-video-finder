@@ -17,12 +17,28 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QRect  # noqa: E402
-from PySide6.QtGui import QColor, QPixmap  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from PySide6.QtCore import (  # noqa: E402
+    QCoreApplication,
+    QEvent,
+    QRect,
+    Qt,  # noqa: E402
+)
+from PySide6.QtGui import (  # noqa: E402
+    QColor,
+    QPixmap,  # noqa: E402
+)
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    cards,  # noqa: E402
+    compare_dialog,  # noqa: E402
+    sheet_loader,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 from akin_video_finder.reporting.sheets import sheet_name  # noqa: E402
 
@@ -46,7 +62,7 @@ def _pump(app, seconds: float) -> None:
 @pytest.fixture()
 def window(tmp_path, qapp, monkeypatch):
     """A MainWindow over one pair, both sheets already rendered on disk."""
-    monkeypatch.setattr(gui_app, "generate_contact_sheet", lambda *a, **k: False)
+    monkeypatch.setattr(sheet_loader, "generate_contact_sheet", lambda *a, **k: False)
 
     cfg = Config(roots=[RootConfig(path=str(tmp_path))])
     cfg = replace(cfg, reporting=replace(cfg.reporting, output_directory=str(tmp_path / "reports")))
@@ -89,11 +105,11 @@ def window(tmp_path, qapp, monkeypatch):
 
 
 def _open_dialog(window, qapp):
-    dialog = gui_app.CompareDialog(window)
+    dialog = compare_dialog.CompareDialog(window)
     dialog.show()
     # Undo the maximize: offscreen screens are 800x800, and the case that
     # broke is an ordinary wide window, not a maximized one
-    dialog.setWindowState(gui_app.Qt.WindowState.WindowNoState)
+    dialog.setWindowState(Qt.WindowState.WindowNoState)
     dialog.resize(*WINDOW_SIZE)
     _pump(qapp, 0.4)
     return dialog
@@ -125,8 +141,8 @@ def test_both_cards_sit_inside_the_window(window, qapp):
 
 
 def _fit_to(window, qapp, monkeypatch, available):
-    monkeypatch.setattr(gui_app.CompareDialog, "_screen_available", lambda self: available)
-    dialog = gui_app.CompareDialog(window)
+    monkeypatch.setattr(compare_dialog.CompareDialog, "_screen_available", lambda self: available)
+    dialog = compare_dialog.CompareDialog(window)
     dialog.show()
     _pump(qapp, 0.2)  # give the shown layout the cards' final widths
     return dialog
@@ -140,7 +156,7 @@ def test_window_uses_the_whole_screen_width_when_it_cannot_fit_two_native_sheets
     dialog = _fit_to(window, qapp, monkeypatch, available)
     try:
         assert dialog.width() == available.width()
-        assert dialog.width() < gui_app._COMPARE_PAIR_WIDTH
+        assert dialog.width() < compare_dialog._COMPARE_PAIR_WIDTH
         # The old 1500 px cap gave each card ~740 px; a fitted window gives
         # both sheets the widest split the monitor allows.
         assert all(card.width() > 900 for card in dialog._dialog_cards)
@@ -153,8 +169,8 @@ def test_window_caps_at_pair_width_on_an_ultrawide(window, qapp, monkeypatch):
     """Wider than two sheets is blank space; the pair width is the ceiling."""
     dialog = _fit_to(window, qapp, monkeypatch, QRect(0, 0, 3440, 1400))
     try:
-        assert dialog.width() == gui_app._COMPARE_PAIR_WIDTH
-        assert all(card.width() == gui_app.CARD_MAX_WIDTH for card in dialog._dialog_cards)
+        assert dialog.width() == compare_dialog._COMPARE_PAIR_WIDTH
+        assert all(card.width() == cards.CARD_MAX_WIDTH for card in dialog._dialog_cards)
     finally:
         dialog.close()
         dialog.deleteLater()

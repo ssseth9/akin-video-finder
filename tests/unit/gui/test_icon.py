@@ -13,10 +13,20 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtGui import QIcon, QImage  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+import sys  # noqa: E402
+
+from PySide6.QtGui import (  # noqa: E402
+    QIcon,
+    QImage,  # noqa: E402
+)
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
+from akin_video_finder.gui import (
+    resources,  # noqa: E402
+)
 from akin_video_finder.gui.icons import icon  # noqa: E402
 from akin_video_finder.gui.theme import token  # noqa: E402
 
@@ -42,12 +52,12 @@ class TestIcon:
             assert (image.width(), image.height()) == (size, size)
 
     def test_the_app_hands_out_an_icon(self, qapp):
-        assert not gui_app._app_icon().isNull()
+        assert not resources._app_icon().isNull()
 
     def test_the_icon_is_found_from_a_source_checkout(self):
         # A frozen build resolves it under sys._MEIPASS instead; both point
         # at the same tree, laid out by the spec files
-        assert gui_app._resource_path("resources", "icons", "akin-video-finder.ico").is_file()
+        assert resources._resource_path("resources", "icons", "akin-video-finder.ico").is_file()
 
     def test_a_small_drawn_icon_is_not_clipped(self, qapp):
         # The painter used to scale a 24-unit drawing by 2 as well as the
@@ -67,6 +77,6 @@ class TestIcon:
         (bundle / "resources" / "icons" / "akin-video-finder.ico").write_bytes(
             (ICON_DIR / "akin-video-finder.ico").read_bytes()
         )
-        monkeypatch.setattr(gui_app.sys, "_MEIPASS", str(bundle), raising=False)
-        assert gui_app._resource_path("resources", "icons") == bundle / "resources" / "icons"
-        assert not gui_app._app_icon().isNull()
+        monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
+        assert resources._resource_path("resources", "icons") == bundle / "resources" / "icons"
+        assert not resources._app_icon().isNull()

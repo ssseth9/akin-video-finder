@@ -9,7 +9,7 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from akin_video_finder.gui.app import _metric_text  # noqa: E402
+from akin_video_finder.gui.formatting import _metric_text  # noqa: E402
 
 
 def _probe(duration: float) -> dict:

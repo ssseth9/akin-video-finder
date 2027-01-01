@@ -49,22 +49,37 @@ _mem_cap_cache: int | None = None
 _FFMPEG_POLL_INTERVAL_S = 0.05
 
 
+class MemoryStatusEx(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+class ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_ulong),
+        ("PageFaultCount", ctypes.c_ulong),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
 def _total_phys_bytes() -> int:
     """Installed physical RAM via GlobalMemoryStatusEx; 0 when unavailable."""
-
-    class MemoryStatusEx(ctypes.Structure):
-        _fields_ = [
-            ("dwLength", ctypes.c_ulong),
-            ("dwMemoryLoad", ctypes.c_ulong),
-            ("ullTotalPhys", ctypes.c_ulonglong),
-            ("ullAvailPhys", ctypes.c_ulonglong),
-            ("ullTotalPageFile", ctypes.c_ulonglong),
-            ("ullAvailPageFile", ctypes.c_ulonglong),
-            ("ullTotalVirtual", ctypes.c_ulonglong),
-            ("ullAvailVirtual", ctypes.c_ulonglong),
-            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-        ]
-
     stat = MemoryStatusEx()
     stat.dwLength = ctypes.sizeof(stat)
     ok = ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
@@ -96,21 +111,6 @@ def ffmpeg_mem_cap_bytes() -> int:
 
 def _working_set_bytes(handle: int) -> int:
     """Process working set via GetProcessMemoryInfo; 0 on failure."""
-
-    class ProcessMemoryCounters(ctypes.Structure):
-        _fields_ = [
-            ("cb", ctypes.c_ulong),
-            ("PageFaultCount", ctypes.c_ulong),
-            ("PeakWorkingSetSize", ctypes.c_size_t),
-            ("WorkingSetSize", ctypes.c_size_t),
-            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-            ("PagefileUsage", ctypes.c_size_t),
-            ("PeakPagefileUsage", ctypes.c_size_t),
-        ]
-
     counters = ProcessMemoryCounters()
     counters.cb = ctypes.sizeof(counters)
     ok = ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
@@ -271,11 +271,6 @@ def frame_ahash(frame: bytes, width: int = 16, height: int = 16) -> int:
         if v > mean:
             bits |= 1 << i
     return bits
-
-
-def hamming_distance(a: int, b: int) -> int:
-    """Bit distance between two 64-bit perceptual hashes."""
-    return (a ^ b).bit_count()
 
 
 _CROP_RE = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
@@ -501,68 +496,6 @@ def extract_frame_png(
         return None
     if result.returncode != 0 or not result.stdout:
         return None
-    return result.stdout
-
-
-def extract_gray_frame(
-    file_path: Path,
-    timestamp_seconds: float,
-    ffmpeg_path: str = "ffmpeg",
-    timeout_seconds: int = 30,
-    width: int = 16,
-    height: int = 16,
-    crop: str | None = None,
-) -> bytes | None:
-    """Extract one frame as normalized grayscale pixels.
-
-    Args:
-        file_path: Video file path.
-        timestamp_seconds: Seek position in seconds.
-        ffmpeg_path: FFmpeg executable path.
-        timeout_seconds: Subprocess timeout.
-        width: Output frame width.
-        height: Output frame height.
-        crop: Optional "crop=W:H:X:Y" filter token applied before scaling,
-            for black-bar normalization.
-
-    Returns:
-        width*height bytes of grayscale pixels, or None on failure.
-    """
-    vf = f"{crop},scale={width}:{height}" if crop else f"scale={width}:{height}"
-    args = [
-        ffmpeg_path,
-        "-v",
-        "error",
-        "-ss",
-        f"{timestamp_seconds:.3f}",
-        "-i",
-        str(file_path),
-        "-frames:v",
-        "1",
-        "-vf",
-        vf,
-        "-max_muxing_queue_size",
-        "128",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "gray",
-        "-",
-    ]
-
-    expected = width * height
-    try:
-        result = run_ffmpeg_bounded(args, timeout_seconds)
-    except subprocess.TimeoutExpired:
-        logger.warning(f"FFmpeg frame extraction timed out: {file_path} @ {timestamp_seconds}s")
-        return None
-    except OSError as e:
-        logger.error(f"FFmpeg execution failed for {file_path}: {e}")
-        return None
-
-    if result.returncode != 0 or len(result.stdout) != expected:
-        return None
-
     return result.stdout
 
 

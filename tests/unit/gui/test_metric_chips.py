@@ -13,9 +13,15 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
-import akin_video_finder.gui.app as gui_app  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402  # noqa: E402
+    QApplication,
+    QLabel,
+)
+
+from akin_video_finder.gui import (
+    cards,  # noqa: E402
+)
 
 
 @pytest.fixture()
@@ -39,7 +45,7 @@ def _probe() -> dict:
     }
 
 
-def _card(width: int = 420) -> gui_app.FileCard:
+def _card(width: int = 420) -> cards.FileCard:
     probe = _probe()
     row = {
         "id": 1,
@@ -51,7 +57,7 @@ def _card(width: int = 420) -> gui_app.FileCard:
         sheet_loader=_Loader(),
         _duration=lambda _file_id: 1626.368,
     )
-    card = gui_app.FileCard(window, row, probe, [(row, probe)], False, [], tie_label="Identical")
+    card = cards.FileCard(window, row, probe, [(row, probe)], False, [], tie_label="Identical")
     card.set_decision(None)
     card.resize(width, 600)
     card.show()

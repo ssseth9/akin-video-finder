@@ -9,6 +9,7 @@ reviewable.
 """
 
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,32 @@ def backup_database(path: Path) -> Path:
     finally:
         src.close()
     return dest
+
+
+def _copy_rows(
+    src: sqlite3.Connection,
+    dst: sqlite3.Connection,
+    table: str,
+    columns: tuple[str, ...],
+    transform: Callable[[Any], tuple[Any, ...] | None] | None = None,
+    *,
+    ignore: bool = False,
+) -> int:
+    """Copy rows from ``src`` to ``dst`` and return the number written.
+
+    ``transform`` maps a source row to the target values, or returns ``None``
+    to skip the row. Without it, ``columns`` are copied as they are.
+    """
+    verb = "INSERT OR IGNORE" if ignore else "INSERT"
+    placeholders = ", ".join("?" for _ in columns)
+    sql = f"{verb} INTO {table} ({', '.join(columns)}) VALUES ({placeholders})"
+    copied = 0
+    for row in src.execute(f"SELECT * FROM {table}"):
+        values = transform(row) if transform is not None else tuple(row[col] for col in columns)
+        if values is None:
+            continue
+        copied += dst.execute(sql, values).rowcount
+    return copied
 
 
 def merge_databases(source: Path, target: Path) -> dict[str, int]:
@@ -296,50 +323,52 @@ def merge_databases(source: Path, target: Path) -> dict[str, int]:
             stats[f"{table}_inserted"] = n
 
         # --- removed-content memory (content-keyed, no remapping) -----
-        n = 0
-        for d in src.execute("SELECT * FROM deleted_content"):
-            n += dst.execute(
-                "INSERT OR IGNORE INTO deleted_content"
-                " (content_key, sha256, source_path, file_size, removed_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (
-                    d["content_key"],
-                    d["sha256"],
-                    d["source_path"],
-                    d["file_size"],
-                    d["removed_at"],
-                ),
-            ).rowcount
-        stats["deleted_content_inserted"] = n
+        stats["deleted_content_inserted"] = _copy_rows(
+            src,
+            dst,
+            "deleted_content",
+            ("content_key", "sha256", "source_path", "file_size", "removed_at"),
+            ignore=True,
+        )
 
         # --- pair comparisons (per imported scan) --------------------
-        n = 0
-        for c in src.execute("SELECT * FROM pair_comparisons"):
+        def _comparison_values(c: Any) -> tuple[Any, ...] | None:
             a, b = file_map.get(c["file_a_id"]), file_map.get(c["file_b_id"])
             if a is None or b is None:
-                continue
-            dst.execute(
-                "INSERT INTO pair_comparisons"
-                " (scan_id, file_a_id, file_b_id, algorithm_version,"
-                "  classification, match_fraction, mean_frame_distance,"
-                "  frames_compared, duration_difference, evidence, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    scan_map[c["scan_id"]],
-                    a,
-                    b,
-                    c["algorithm_version"],
-                    c["classification"],
-                    c["match_fraction"],
-                    c["mean_frame_distance"],
-                    c["frames_compared"],
-                    c["duration_difference"],
-                    c["evidence"],
-                    c["created_at"],
-                ),
+                return None
+            return (
+                scan_map[c["scan_id"]],
+                a,
+                b,
+                c["algorithm_version"],
+                c["classification"],
+                c["match_fraction"],
+                c["mean_frame_distance"],
+                c["frames_compared"],
+                c["duration_difference"],
+                c["evidence"],
+                c["created_at"],
             )
-            n += 1
-        stats["comparisons_imported"] = n
+
+        stats["comparisons_imported"] = _copy_rows(
+            src,
+            dst,
+            "pair_comparisons",
+            (
+                "scan_id",
+                "file_a_id",
+                "file_b_id",
+                "algorithm_version",
+                "classification",
+                "match_fraction",
+                "mean_frame_distance",
+                "frames_compared",
+                "duration_difference",
+                "evidence",
+                "created_at",
+            ),
+            _comparison_values,
+        )
 
         # --- duplicate groups + members (legacy) ---------------------
         # Matching no longer writes groups; these tables only exist in
@@ -355,40 +384,50 @@ def merge_databases(source: Path, target: Path) -> dict[str, int]:
             assert cur.lastrowid is not None
             group_map[g["id"]] = cur.lastrowid
         stats["groups_imported"] = len(group_map)
-        n = 0
-        for m in src.execute("SELECT * FROM duplicate_group_members"):
-            if m["group_id"] in group_map and m["file_id"] in file_map:
-                dst.execute(
-                    "INSERT OR IGNORE INTO duplicate_group_members (group_id, file_id)"
-                    " VALUES (?, ?)",
-                    (group_map[m["group_id"]], file_map[m["file_id"]]),
-                )
-                n += 1
-        stats["group_members_imported"] = n
+        stats["group_members_imported"] = _copy_rows(
+            src,
+            dst,
+            "duplicate_group_members",
+            ("group_id", "file_id"),
+            lambda m: (
+                (group_map[m["group_id"]], file_map[m["file_id"]])
+                if m["group_id"] in group_map and m["file_id"] in file_map
+                else None
+            ),
+            ignore=True,
+        )
 
         # --- review decisions ----------------------------------------
-        n = 0
-        for d in src.execute("SELECT * FROM review_decisions"):
-            if d["file_id"] not in file_map:
-                continue
-            dst.execute(
-                "INSERT OR IGNORE INTO review_decisions"
-                " (file_id, scan_id, decision, decided_at) VALUES (?, ?, ?, ?)",
-                (file_map[d["file_id"]], scan_map[d["scan_id"]], d["decision"], d["decided_at"]),
-            )
-            n += 1
-        stats["decisions_imported"] = n
+        stats["decisions_imported"] = _copy_rows(
+            src,
+            dst,
+            "review_decisions",
+            ("file_id", "scan_id", "decision", "decided_at"),
+            lambda d: (
+                (file_map[d["file_id"]], scan_map[d["scan_id"]], d["decision"], d["decided_at"])
+                if d["file_id"] in file_map
+                else None
+            ),
+            ignore=True,
+        )
 
         # --- file actions (restore manifest references real paths) ---
-        n = 0
-        for a in src.execute("SELECT * FROM file_actions"):
-            if a["file_id"] not in file_map:
-                continue
-            dst.execute(
-                "INSERT INTO file_actions"
-                " (file_id, scan_id, action, source_path, quarantine_path,"
-                "  status, executed_at, restored_at, error)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        stats["actions_imported"] = _copy_rows(
+            src,
+            dst,
+            "file_actions",
+            (
+                "file_id",
+                "scan_id",
+                "action",
+                "source_path",
+                "quarantine_path",
+                "status",
+                "executed_at",
+                "restored_at",
+                "error",
+            ),
+            lambda a: (
                 (
                     file_map[a["file_id"]],
                     scan_map[a["scan_id"]],
@@ -399,10 +438,11 @@ def merge_databases(source: Path, target: Path) -> dict[str, int]:
                     a["executed_at"],
                     a["restored_at"],
                     a["error"],
-                ),
-            )
-            n += 1
-        stats["actions_imported"] = n
+                )
+                if a["file_id"] in file_map
+                else None
+            ),
+        )
 
         # --- ignored pairs/groups (path-keyed, no remapping) ---------
         imported = 0
@@ -415,14 +455,13 @@ def merge_databases(source: Path, target: Path) -> dict[str, int]:
                 (d["key_a"], d["key_b"], d["created_at"], d["reason"]),
             ).rowcount
         stats["dismissed_pairs_imported"] = imported
-        imported = 0
-        for g in src.execute("SELECT * FROM dismissed_groups"):
-            imported += dst.execute(
-                "INSERT OR IGNORE INTO dismissed_groups"
-                " (group_key, member_count, created_at) VALUES (?, ?, ?)",
-                (g["group_key"], g["member_count"], g["created_at"]),
-            ).rowcount
-        stats["dismissed_groups_imported"] = imported
+        stats["dismissed_groups_imported"] = _copy_rows(
+            src,
+            dst,
+            "dismissed_groups",
+            ("group_key", "member_count", "created_at"),
+            ignore=True,
+        )
 
         dst.commit()
         return stats

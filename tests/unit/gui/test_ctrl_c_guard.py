@@ -14,7 +14,10 @@ from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtGui import QPalette  # noqa: E402
+
+from PySide6.QtGui import (
+    QPalette,  # noqa: E402
+)
 
 import akin_video_finder.cli.main as cli_main  # noqa: E402
 import akin_video_finder.gui.app as gui_app  # noqa: E402

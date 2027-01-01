@@ -13,10 +13,16 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    formatting,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 GB = 1_000_000_000
@@ -116,23 +122,23 @@ class TestTheFigureText:
     """A range while the page holds anything the matcher is not sure about."""
 
     def test_no_space_is_no_figure(self):
-        assert gui_app._savings_text(0, 0) == ""
+        assert formatting._savings_text(0, 0) == ""
 
     def test_agreement_is_one_number(self):
-        assert gui_app._savings_text(GB, GB) == "~1.0 GB recoverable"
+        assert formatting._savings_text(GB, GB) == "~1.0 GB recoverable"
 
     def test_a_zero_floor_is_up_to_the_high_end(self):
-        assert gui_app._savings_text(0, 2 * GB) == "Up to 2.0 GB recoverable"
+        assert formatting._savings_text(0, 2 * GB) == "Up to 2.0 GB recoverable"
 
     def test_a_nonzero_range_spells_out_from_to(self):
-        assert gui_app._savings_text(GB, 2 * GB) == "From 1.0 to 2.0 GB recoverable"
+        assert formatting._savings_text(GB, 2 * GB) == "From 1.0 to 2.0 GB recoverable"
 
     def test_megabytes_stay_megabytes(self):
         """A 4.1 MB pair used to read "~0.0 GB recoverable"."""
-        assert gui_app._savings_text(4_100_000, 4_100_000) == "~4.1 MB recoverable"
-        assert gui_app._size_text(4_100_000) == "4.1 MB"
-        assert gui_app._size_text(2_000_000_000) == "2.0 GB"
-        assert gui_app._size_text(512_000) == "512 KB"
+        assert formatting._savings_text(4_100_000, 4_100_000) == "~4.1 MB recoverable"
+        assert formatting._size_text(4_100_000) == "4.1 MB"
+        assert formatting._size_text(2_000_000_000) == "2.0 GB"
+        assert formatting._size_text(512_000) == "512 KB"
 
 
 class TestRangeUntilCertain:

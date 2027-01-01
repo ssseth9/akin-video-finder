@@ -15,11 +15,19 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QRect  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from PySide6.QtCore import (
+    QRect,  # noqa: E402
+)
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    main_window,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 FULL = QRect(0, 0, 1536, 864)
@@ -32,7 +40,7 @@ def qapp():
 
 
 def _inset(window, *, available, full, taskbar, dpr=2.5):
-    return gui_app._bottom_taskbar_inset(
+    return main_window._bottom_taskbar_inset(
         window,
         available=available,
         full=full,

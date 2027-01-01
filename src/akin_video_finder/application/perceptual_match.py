@@ -696,6 +696,33 @@ class PerceptualMatchService:
         if self.progress_callback:
             self.progress_callback(event)
 
+    def _extract_in_pool(
+        self,
+        pending: list[dict[str, Any]],
+        extract: Callable[[dict[str, Any]], Any],
+        cancellation_token: CancellationToken | None,
+        initial_done: int = 0,
+    ) -> Iterator[tuple[int, dict[str, Any], Future[Any]]]:
+        """Run ``extract`` over ``pending`` files with a bounded worker pool.
+
+        Yields ``(done, file_row, future)`` where ``done`` counts the files
+        finished so far, cache hits included when the caller passes them as
+        ``initial_done``.
+        """
+        workers = max(1, self.config.signature_workers)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for offset, (file_row, future) in enumerate(
+                _bounded_completed(
+                    pool,
+                    pending,
+                    extract,
+                    cancellation_token,
+                    workers * 2,
+                ),
+                start=1,
+            ):
+                yield initial_done + offset, file_row, future
+
     def _detect_crop(
         self,
         file_row: dict[str, Any],
@@ -996,49 +1023,44 @@ class PerceptualMatchService:
         # FFmpeg extraction is I/O- and decode-bound; run a small pool of
         # workers while DB writes stay serialized on this thread
         total = len(files)
-        done = len(signatures)
-        workers = max(1, self.config.signature_workers)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for file_row, future in _bounded_completed(
-                pool,
-                pending,
-                lambda f: self._extract_signature(f, cancellation_token),
-                cancellation_token,
-                workers * 2,
-            ):
-                done += 1
-                self._emit_progress(
-                    ProgressEvent(
-                        phase="signing",
-                        completed_count=done,
-                        total_count=total,
-                        current_path=file_row["original_path"],
-                        message=f"Signing {done}/{total}",
-                    )
+        for done, file_row, future in self._extract_in_pool(
+            pending,
+            lambda f: self._extract_signature(f, cancellation_token),
+            cancellation_token,
+            initial_done=len(signatures),
+        ):
+            self._emit_progress(
+                ProgressEvent(
+                    phase="signing",
+                    completed_count=done,
+                    total_count=total,
+                    current_path=file_row["original_path"],
+                    message=f"Signing {done}/{total}",
                 )
-                sig, error_msg = future.result()
-                if error_msg == "cancelled":
-                    continue
-                if error_msg:
-                    logger.error(error_msg)
-                    result.errors.append(error_msg)
-                    result.signature_errors += 1
-                if sig is None:
-                    continue
-                self.repository.upsert_signature(
-                    file_row["id"],
-                    self._sig_version,
-                    json.dumps(list(sig.timestamps)),
-                    sig.frames,
-                    b"".join(h.to_bytes(8, "little") for h in sig.hashes),
-                    file_row["size"],
-                    file_row["mtime_ns"],
-                )
-                # Commit per file: extraction is slow, so each signature is
-                # durable progress a crash or interruption must not lose
-                self.repository.commit()
-                signatures[file_row["id"]] = sig
-                result.files_signed += 1
+            )
+            sig, error_msg = future.result()
+            if error_msg == "cancelled":
+                continue
+            if error_msg:
+                logger.error(error_msg)
+                result.errors.append(error_msg)
+                result.signature_errors += 1
+            if sig is None:
+                continue
+            self.repository.upsert_signature(
+                file_row["id"],
+                self._sig_version,
+                json.dumps(list(sig.timestamps)),
+                sig.frames,
+                b"".join(h.to_bytes(8, "little") for h in sig.hashes),
+                file_row["size"],
+                file_row["mtime_ns"],
+            )
+            # Commit per file: extraction is slow, so each signature is
+            # durable progress a crash or interruption must not lose
+            self.repository.commit()
+            signatures[file_row["id"]] = sig
+            result.files_signed += 1
 
         return signatures
 
@@ -1332,47 +1354,40 @@ class PerceptualMatchService:
             return bags
 
         total = len(pending)
-        workers = max(1, self.config.signature_workers)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for done, (file_row, future) in enumerate(
-                _bounded_completed(
-                    pool,
-                    pending,
-                    lambda f: self._extract_head_bag(f, cancellation_token),
-                    cancellation_token,
-                    workers * 2,
-                ),
-                start=1,
-            ):
-                hashes, error = future.result()
-                if error == "cancelled":
-                    continue
-                if error is not None:
-                    result.errors.append(error)
-                    continue
-                result.files_head_bagged += 1
-                bags[file_row["id"]] = hashes
-                self.repository.upsert_head_bag(
-                    file_row["id"],
-                    self._bag_version,
-                    self.config.head_bag_seconds,
-                    b"".join(value.to_bytes(8, "little") for value in hashes),
-                    file_row["size"],
-                    file_row["mtime_ns"],
+        for done, file_row, future in self._extract_in_pool(
+            pending,
+            lambda f: self._extract_head_bag(f, cancellation_token),
+            cancellation_token,
+        ):
+            hashes, error = future.result()
+            if error == "cancelled":
+                continue
+            if error is not None:
+                result.errors.append(error)
+                continue
+            result.files_head_bagged += 1
+            bags[file_row["id"]] = hashes
+            self.repository.upsert_head_bag(
+                file_row["id"],
+                self._bag_version,
+                self.config.head_bag_seconds,
+                b"".join(value.to_bytes(8, "little") for value in hashes),
+                file_row["size"],
+                file_row["mtime_ns"],
+            )
+            # Commit per file: extraction is slow, so an open transaction
+            # would keep SQLite's single writer slot for minutes.
+            if hasattr(self.repository, "commit"):
+                self.repository.commit()
+            self._emit_progress(
+                ProgressEvent(
+                    phase="headbag",
+                    completed_count=done,
+                    total_count=total,
+                    current_path=file_row["original_path"],
+                    message=f"Matching starts {done}/{total}",
                 )
-                # Commit per file: extraction is slow, so an open transaction
-                # would keep SQLite's single writer slot for minutes.
-                if hasattr(self.repository, "commit"):
-                    self.repository.commit()
-                self._emit_progress(
-                    ProgressEvent(
-                        phase="headbag",
-                        completed_count=done,
-                        total_count=total,
-                        current_path=file_row["original_path"],
-                        message=f"Matching starts {done}/{total}",
-                    )
-                )
+            )
         if hasattr(self.repository, "commit"):
             self.repository.commit()
         return bags
@@ -2015,48 +2030,43 @@ class PerceptualMatchService:
                 pending.append(file_row)
 
         total = len(candidate_ids)
-        done = len(fingerprints)
-        workers = max(1, self.config.signature_workers)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for file_row, future in _bounded_completed(
-                pool,
-                pending,
-                lambda f: self._extract_fingerprint(f, cancellation_token),
-                cancellation_token,
-                workers * 2,
-            ):
-                done += 1
-                self._emit_progress(
-                    ProgressEvent(
-                        phase="fingerprinting",
-                        completed_count=done,
-                        total_count=total,
-                        current_path=file_row["original_path"],
-                        message=f"Fingerprinting {done}/{total}",
-                    )
+        for done, file_row, future in self._extract_in_pool(
+            pending,
+            lambda f: self._extract_fingerprint(f, cancellation_token),
+            cancellation_token,
+            initial_done=len(fingerprints),
+        ):
+            self._emit_progress(
+                ProgressEvent(
+                    phase="fingerprinting",
+                    completed_count=done,
+                    total_count=total,
+                    current_path=file_row["original_path"],
+                    message=f"Fingerprinting {done}/{total}",
                 )
-                fp, error_msg = future.result()
-                if error_msg == "cancelled":
-                    continue
-                if error_msg:
-                    logger.error(error_msg)
-                    result.errors.append(error_msg)
-                    result.fingerprint_errors += 1
-                if fp is None:
-                    continue
-                self.repository.upsert_fingerprint(
-                    file_row["id"],
-                    self._fp_version,
-                    json.dumps(list(fp.timestamps)),
-                    fp.frames,
-                    file_row["size"],
-                    file_row["mtime_ns"],
-                )
-                # Commit per file: fingerprinting is slow, so each result is
-                # durable progress a crash or interruption must not lose
-                self.repository.commit()
-                fingerprints[file_row["id"]] = fp
-                result.files_fingerprinted += 1
+            )
+            fp, error_msg = future.result()
+            if error_msg == "cancelled":
+                continue
+            if error_msg:
+                logger.error(error_msg)
+                result.errors.append(error_msg)
+                result.fingerprint_errors += 1
+            if fp is None:
+                continue
+            self.repository.upsert_fingerprint(
+                file_row["id"],
+                self._fp_version,
+                json.dumps(list(fp.timestamps)),
+                fp.frames,
+                file_row["size"],
+                file_row["mtime_ns"],
+            )
+            # Commit per file: fingerprinting is slow, so each result is
+            # durable progress a crash or interruption must not lose
+            self.repository.commit()
+            fingerprints[file_row["id"]] = fp
+            result.files_fingerprinted += 1
 
         return fingerprints
 
@@ -2096,46 +2106,41 @@ class PerceptualMatchService:
                 pending.append(file_row)
 
         total = len(candidate_ids)
-        done = len(sigs)
-        workers = max(1, self.config.signature_workers)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for file_row, future in _bounded_completed(
-                pool,
-                pending,
-                lambda f: self._extract_audio(f, cancellation_token),
-                cancellation_token,
-                workers * 2,
-            ):
-                done += 1
-                self._emit_progress(
-                    ProgressEvent(
-                        phase="audio",
-                        completed_count=done,
-                        total_count=total,
-                        current_path=file_row["original_path"],
-                        message=f"Audio fingerprint {done}/{total}",
-                    )
+        for done, file_row, future in self._extract_in_pool(
+            pending,
+            lambda f: self._extract_audio(f, cancellation_token),
+            cancellation_token,
+            initial_done=len(sigs),
+        ):
+            self._emit_progress(
+                ProgressEvent(
+                    phase="audio",
+                    completed_count=done,
+                    total_count=total,
+                    current_path=file_row["original_path"],
+                    message=f"Audio fingerprint {done}/{total}",
                 )
-                sig, n_windows, error_msg = future.result()
-                if error_msg == "cancelled":
-                    continue
-                if error_msg:
-                    logger.error(error_msg)
-                    result.errors.append(error_msg)
-                    result.fingerprint_errors += 1
-                if sig is None:
-                    continue
-                self.repository.upsert_audio_fingerprint(
-                    file_row["id"],
-                    self._audio_version,
-                    n_windows,
-                    self.config.audio_bands,
-                    sig,
-                    file_row["size"],
-                    file_row["mtime_ns"],
-                )
-                self.repository.commit()
-                sigs[file_row["id"]] = sig
+            )
+            sig, n_windows, error_msg = future.result()
+            if error_msg == "cancelled":
+                continue
+            if error_msg:
+                logger.error(error_msg)
+                result.errors.append(error_msg)
+                result.fingerprint_errors += 1
+            if sig is None:
+                continue
+            self.repository.upsert_audio_fingerprint(
+                file_row["id"],
+                self._audio_version,
+                n_windows,
+                self.config.audio_bands,
+                sig,
+                file_row["size"],
+                file_row["mtime_ns"],
+            )
+            self.repository.commit()
+            sigs[file_row["id"]] = sig
 
         return sigs
 
@@ -2346,6 +2351,68 @@ class PerceptualMatchService:
             for index, frame in zip(batch, retried, strict=True):
                 frames_out[index] = frame
 
+    def _apply_local_divergence_gate(
+        self, classification: str, divergent: float, result: PerceptualMatchResult
+    ) -> str:
+        """Downgrade VERY_LIKELY when matched blocks diverge sharply."""
+        if classification == CLASS_VERY_LIKELY and divergent > self.config.vl_local_divergence_max:
+            result.very_likely -= 1
+            result.possible += 1
+            return CLASS_POSSIBLE
+        return classification
+
+    def _apply_audio_gate(
+        self, classification: str, audio_dist: float | None, result: PerceptualMatchResult
+    ) -> str:
+        """Downgrade VERY_LIKELY when the soundtrack diverges."""
+        if (
+            classification == CLASS_VERY_LIKELY
+            and audio_dist is not None
+            and audio_dist > self.config.audio_divergence_threshold
+        ):
+            result.very_likely -= 1
+            result.possible += 1
+            return CLASS_POSSIBLE
+        return classification
+
+    def _record_compared_pair(
+        self,
+        scan_id: int,
+        file_a: dict[str, Any],
+        file_b: dict[str, Any],
+        is_trimmed: bool,
+        classification: str,
+        match_fraction: float,
+        mean_distance: float,
+        frames_compared: int,
+        duration_diff: float,
+        evidence: str,
+    ) -> None:
+        """Persist a pair comparison row and its cached verdict."""
+        self.repository.create_pair_comparison(
+            scan_id=scan_id,
+            file_a_id=file_a["id"],
+            file_b_id=file_b["id"],
+            algorithm_version=MATCH_ALGORITHM_VERSION,
+            classification=classification,
+            match_fraction=match_fraction,
+            mean_frame_distance=mean_distance,
+            frames_compared=frames_compared,
+            duration_difference=duration_diff,
+            evidence=evidence,
+        )
+        self._store_pair_verdict(
+            file_a,
+            file_b,
+            is_trimmed,
+            classification,
+            match_fraction,
+            mean_distance,
+            frames_compared,
+            duration_diff,
+            evidence,
+        )
+
     def _record_offset_hit(
         self,
         scan_id: int,
@@ -2396,10 +2463,7 @@ class PerceptualMatchService:
                     self.config.audio_window_seconds,
                     self.config.audio_windows,
                 )
-                if audio_dist > self.config.audio_divergence_threshold:
-                    classification = CLASS_POSSIBLE
-                    result.very_likely -= 1
-                    result.possible += 1
+                classification = self._apply_audio_gate(classification, audio_dist, result)
 
         result.comparisons += 1
         evidence = json.dumps(
@@ -2605,10 +2669,7 @@ class PerceptualMatchService:
                 self.config.frame_height,
                 self.config.vl_local_divergence_distance,
             )
-            if divergent > self.config.vl_local_divergence_max:
-                classification = CLASS_POSSIBLE
-                result.very_likely -= 1
-                result.possible += 1
+        classification = self._apply_local_divergence_gate(classification, divergent, result)
 
         # Audio divergence gate: re-encodes/upscales share the audio
         # track; same-scene-different-content does not. Silent/no-audio
@@ -2625,10 +2686,7 @@ class PerceptualMatchService:
                     float(file_a.get("_duration") or 0.0),
                     float(file_b.get("_duration") or 0.0),
                 )
-                if audio_dist > self.config.audio_divergence_threshold:
-                    classification = CLASS_POSSIBLE
-                    result.very_likely -= 1
-                    result.possible += 1
+        classification = self._apply_audio_gate(classification, audio_dist, result)
 
         evidence = json.dumps(
             {
@@ -2648,19 +2706,8 @@ class PerceptualMatchService:
             }
         )
 
-        self.repository.create_pair_comparison(
-            scan_id=scan_id,
-            file_a_id=file_a["id"],
-            file_b_id=file_b["id"],
-            algorithm_version=MATCH_ALGORITHM_VERSION,
-            classification=classification,
-            match_fraction=match_fraction,
-            mean_frame_distance=mean_distance,
-            frames_compared=compared,
-            duration_difference=duration_diff,
-            evidence=evidence,
-        )
-        self._store_pair_verdict(
+        self._record_compared_pair(
+            scan_id,
             file_a,
             file_b,
             False,
@@ -2840,10 +2887,7 @@ class PerceptualMatchService:
                 self.config.frame_height,
                 self.config.vl_local_divergence_distance,
             )
-            if divergent > self.config.vl_local_divergence_max:
-                classification = CLASS_POSSIBLE
-                result.very_likely -= 1
-                result.possible += 1
+        classification = self._apply_local_divergence_gate(classification, divergent, result)
 
         # Audio divergence gate for the trim path. The windows are aligned by
         # the measured trim offset, not by normalized position, so the same
@@ -2872,10 +2916,7 @@ class PerceptualMatchService:
                     self.config.audio_windows,
                     time_scale=speed_scale,
                 )
-                if audio_dist > self.config.audio_divergence_threshold:
-                    classification = CLASS_POSSIBLE
-                    result.very_likely -= 1
-                    result.possible += 1
+        classification = self._apply_audio_gate(classification, audio_dist, result)
 
         evidence = json.dumps(
             {
@@ -2897,19 +2938,8 @@ class PerceptualMatchService:
                 "audio_distance": audio_dist,
             }
         )
-        self.repository.create_pair_comparison(
-            scan_id=scan_id,
-            file_a_id=file_a["id"],
-            file_b_id=file_b["id"],
-            algorithm_version=MATCH_ALGORITHM_VERSION,
-            classification=classification,
-            match_fraction=matched_share,
-            mean_frame_distance=mean_distance,
-            frames_compared=n_s,
-            duration_difference=duration_diff,
-            evidence=evidence,
-        )
-        self._store_pair_verdict(
+        self._record_compared_pair(
+            scan_id,
             file_a,
             file_b,
             True,

@@ -13,11 +13,18 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+import time  # noqa: E402
+
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
 from akin_video_finder.core.models import ProgressEvent  # noqa: E402
+from akin_video_finder.gui import (
+    scan_run,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import DatabaseRepository  # noqa: E402
 
 
@@ -111,10 +118,10 @@ def test_cancel_before_the_service_exists_is_replayed(tmp_path, qapp, monkeypatc
         def scan(self):
             return {"status": "interrupted"}
 
-    monkeypatch.setattr(gui_app, "DatabaseRepository", FakeRepo)
-    monkeypatch.setattr(gui_app, "ScanService", FakeService)
+    monkeypatch.setattr(scan_run, "DatabaseRepository", FakeRepo)
+    monkeypatch.setattr(scan_run, "ScanService", FakeService)
 
-    worker = gui_app.ScanWorker(_config(tmp_path), tmp_path / "v.db")
+    worker = scan_run.ScanWorker(_config(tmp_path), tmp_path / "v.db")
     worker.cancel()
     worker.run()
 
@@ -183,7 +190,7 @@ class TestThePauseDoesNotCountAsScanTime:
         win = window()
         win.scan_worker = _FakeWorker()
         clock = [1_000.0]
-        monkeypatch.setattr(gui_app.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         win._on_scan_progress(_event("probing", 100, 6449, "P:/v/a.mp4"))
         clock[0] += 5.0
         win._on_scan_progress(_event("probing", 1100, 6449, "P:/v/b.mp4"))
@@ -204,7 +211,7 @@ class TestThePauseDoesNotCountAsScanTime:
         win = window()
         win.scan_worker = _FakeWorker()
         clock = [1_000.0]
-        monkeypatch.setattr(gui_app.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         win._scan_started = clock[0]
         clock[0] += 10.0
         win._toggle_pause()
@@ -242,7 +249,7 @@ class TestThePauseDoesNotCountAsScanTime:
         win = window()
         win.scan_worker = _FakeWorker()
         clock = [1_000.0]
-        monkeypatch.setattr(gui_app.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         win._on_scan_progress(_event("probing", 100, 6449, "P:/v/a.mp4"))
         clock[0] += 10.0
         win._toggle_pause()
@@ -257,7 +264,7 @@ class TestThePauseDoesNotCountAsScanTime:
         win = window()
         win.scan_worker = _FakeWorker()
         clock = [1_000.0]
-        monkeypatch.setattr(gui_app.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         win._on_scan_progress(_event("probing", 100, 6449, "P:/v/a.mp4"))
         clock[0] += 5.0
         win._on_scan_progress(_event("probing", 1100, 6449, "P:/v/b.mp4"))
@@ -280,7 +287,7 @@ class TestThePauseDoesNotCountAsScanTime:
         win = window()
         win.scan_worker = _FakeWorker()
         clock = [1_000.0]
-        monkeypatch.setattr(gui_app.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         win._scan_started = clock[0]
         clock[0] += 10.0
         win._toggle_pause()

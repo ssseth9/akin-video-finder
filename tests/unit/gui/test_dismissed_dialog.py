@@ -16,11 +16,18 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+
 from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+    QMessageBox,
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import (
+    dialogs,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import (  # noqa: E402
     DISMISS_REASON_FALSE_POSITIVE,
     DISMISS_REASON_KEEP_DUPLICATES,
@@ -107,8 +114,8 @@ def library(tmp_path, qapp):
     repo.close()
 
 
-def _dialog(window) -> gui_app.HiddenPairsDialog:
-    dlg = gui_app.HiddenPairsDialog(window)
+def _dialog(window) -> dialogs.HiddenPairsDialog:
+    dlg = dialogs.HiddenPairsDialog(window)
     return dlg
 
 
@@ -313,9 +320,7 @@ def test_a_locked_database_is_reported_and_nothing_is_lost(library, monkeypatch)
     win = _open()
     dlg = _dialog(win)
     warnings: list[tuple] = []
-    monkeypatch.setattr(
-        gui_app.QMessageBox, "warning", lambda *args, **kwargs: warnings.append(args)
-    )
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args, **kwargs: warnings.append(args))
     before_dismissed = set(win.dismissed)
     repo.conn.execute("PRAGMA busy_timeout = 50")
     lock = sqlite3.connect(repo.db_path)

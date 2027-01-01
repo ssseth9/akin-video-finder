@@ -14,7 +14,13 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea  # noqa: E402
+
+from PySide6.QtWidgets import (  # noqa: E402  # noqa: E402
+    QApplication,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
@@ -133,7 +139,7 @@ def test_clear_memory_is_disabled_when_nothing_is_remembered(window, monkeypatch
 
 def test_appearance_card_does_not_repeat_the_same_list(window):
     descriptions = [
-        label.text() for label in window.settings_tab.findChildren(gui_app.QLabel) if label.text()
+        label.text() for label in window.settings_tab.findChildren(QLabel) if label.text()
     ]
     assert any("Interface scale applies on the next start." in text for text in descriptions)
     assert not any(text.count("Theme, contrast, and reduced motion") > 1 for text in descriptions)

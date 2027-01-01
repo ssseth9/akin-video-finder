@@ -23,12 +23,26 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent  # noqa: E402
-from PySide6.QtGui import QColor, QPixmap  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from PySide6.QtCore import (  # noqa: E402
+    QCoreApplication,
+    QEvent,  # noqa: E402
+)
+from PySide6.QtGui import (  # noqa: E402
+    QColor,
+    QPixmap,  # noqa: E402
+)
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,  # noqa: E402
+)
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
 from akin_video_finder.configuration.models import Config, RootConfig  # noqa: E402
+from akin_video_finder.gui import cards as cards_mod  # noqa: E402
+from akin_video_finder.gui import (
+    compare_dialog,  # noqa: E402
+    sheet_loader,  # noqa: E402
+)
 from akin_video_finder.persistence.repository import (  # noqa: E402
     DISMISS_REASON_KEEP_DUPLICATES,
     DatabaseRepository,
@@ -58,7 +72,7 @@ def _pump(app, seconds: float) -> None:
 @pytest.fixture()
 def window(tmp_path, qapp, monkeypatch):
     """A MainWindow over eight pairs with every sheet already on disk."""
-    monkeypatch.setattr(gui_app, "generate_contact_sheet", lambda *a, **k: False)
+    monkeypatch.setattr(sheet_loader, "generate_contact_sheet", lambda *a, **k: False)
 
     cfg = Config(roots=[RootConfig(path=str(tmp_path))])
     cfg = replace(cfg, reporting=replace(cfg.reporting, output_directory=str(tmp_path / "reports")))
@@ -113,7 +127,7 @@ def window(tmp_path, qapp, monkeypatch):
 def test_pair_swap_paints_the_cached_sheet_immediately(window, qapp, monkeypatch):
     """The first paint of a new pair shows the sheet, at its final size."""
     paints: dict[int, list[tuple[bool, int]]] = {}  # per card instance
-    original = gui_app.FileCard.paintEvent
+    original = cards_mod.FileCard.paintEvent
 
     def paint(self, event):  # type: ignore[no-untyped-def]
         paints.setdefault(id(self), []).append(
@@ -121,9 +135,9 @@ def test_pair_swap_paints_the_cached_sheet_immediately(window, qapp, monkeypatch
         )
         original(self, event)
 
-    monkeypatch.setattr(gui_app.FileCard, "paintEvent", paint)
+    monkeypatch.setattr(cards_mod.FileCard, "paintEvent", paint)
 
-    dialog = gui_app.CompareDialog(window)
+    dialog = compare_dialog.CompareDialog(window)
     try:
         dialog.show()
         _pump(qapp, 0.6)  # the first pair settles
@@ -148,7 +162,7 @@ def test_pair_swap_paints_the_cached_sheet_immediately(window, qapp, monkeypatch
 
 def test_undo_restores_the_mark_and_returns_to_its_pair(window, qapp):
     """C must undo the action, not clear the pair the reviewer moved to."""
-    dialog = gui_app.CompareDialog(window)
+    dialog = compare_dialog.CompareDialog(window)
     try:
         dialog.show()
         _pump(qapp, 0.6)
@@ -177,7 +191,7 @@ def test_undo_restores_the_mark_and_returns_to_its_pair(window, qapp):
 
 def test_undo_restores_a_hidden_pair(window, qapp):
     """A hide made from Compare is one C away, like the Results toast."""
-    dialog = gui_app.CompareDialog(window)
+    dialog = compare_dialog.CompareDialog(window)
     try:
         dialog.show()
         _pump(qapp, 0.6)
@@ -204,8 +218,8 @@ def test_pair_swap_does_no_sheet_work_for_cached_pairs(window, qapp, monkeypatch
     """Hiding a pair must not re-request or re-decode rendered sheets."""
     requests: list[tuple[int, int]] = []
     decodes: list[bool] = []  # True when the card already showed that path
-    original_request = gui_app.SheetLoader.request
-    original_set_sheet = gui_app.FileCard.set_sheet
+    original_request = sheet_loader.SheetLoader.request
+    original_set_sheet = cards_mod.FileCard.set_sheet
 
     def request(self, file_row, duration_s, *, priority=0):  # type: ignore[no-untyped-def]
         requests.append((file_row["id"], priority))
@@ -215,10 +229,10 @@ def test_pair_swap_does_no_sheet_work_for_cached_pairs(window, qapp, monkeypatch
         decodes.append(path == self.sheet_path)
         return original_set_sheet(self, path)
 
-    monkeypatch.setattr(gui_app.SheetLoader, "request", request)
-    monkeypatch.setattr(gui_app.FileCard, "set_sheet", set_sheet)
+    monkeypatch.setattr(sheet_loader.SheetLoader, "request", request)
+    monkeypatch.setattr(cards_mod.FileCard, "set_sheet", set_sheet)
 
-    dialog = gui_app.CompareDialog(window)
+    dialog = compare_dialog.CompareDialog(window)
     try:
         dialog.show()
         _pump(qapp, 0.6)

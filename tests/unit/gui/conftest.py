@@ -15,13 +15,13 @@ from akin_video_finder.infrastructure.video_tools import ToolStatus, VideoToolHe
 
 @pytest.fixture(autouse=True)
 def healthy_video_tools(monkeypatch):
-    from akin_video_finder.gui import app as gui_app
+    from akin_video_finder.gui import tools_page
 
     healthy = VideoToolHealth(
         ffmpeg=ToolStatus("ffmpeg", "ffmpeg.exe", "C:/tools/ffmpeg.exe"),
         ffprobe=ToolStatus("ffprobe", "ffprobe.exe", "C:/tools/ffprobe.exe"),
     )
-    monkeypatch.setattr(gui_app, "check_video_tools", lambda config=None: healthy)
-    monkeypatch.setattr(gui_app, "discover_video_tools", lambda **kwargs: healthy)
-    monkeypatch.setattr(gui_app, "validate_tool", lambda path, kind, timeout_seconds=5.0: True)
+    monkeypatch.setattr(tools_page, "check_video_tools", lambda config=None: healthy)
+    monkeypatch.setattr(tools_page, "discover_video_tools", lambda **kwargs: healthy)
+    monkeypatch.setattr(tools_page, "validate_tool", lambda path, kind, timeout_seconds=5.0: True)
     return healthy
