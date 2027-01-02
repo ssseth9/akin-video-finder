@@ -650,8 +650,9 @@ class FileCard(QFrame):
             return
         self._sheet_requested = True
         try:
+            source_row = self.main_window._sheet_source_row(self.file_row)
             self.main_window.sheet_loader.request(
-                self.file_row, self.main_window._duration(self.file_row["id"])
+                source_row, self.main_window._duration(source_row["id"])
             )
         except Exception:
             # A failure here would leave the card on 'rendering…'

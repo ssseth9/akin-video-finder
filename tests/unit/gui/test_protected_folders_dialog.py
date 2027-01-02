@@ -8,10 +8,13 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
-from PySide6.QtWidgets import (  # noqa: E402  # noqa: E402
+from PySide6.QtCore import QPoint  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QDialog,
     QFileDialog,
+    QLabel,
+    QPushButton,
 )
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
@@ -74,6 +77,24 @@ def test_dialog_adds_and_removes_folders(window, tmp_path, monkeypatch) -> None:
     assert dialog.list_widget.count() == 0
     assert dialog._remove_button.isEnabled() is False
     assert dialog._empty_state.isHidden() is False
+
+
+def test_footer_buttons_share_one_row_and_empty_body_uses_full_width(window) -> None:
+    dialog = tools_page.ProtectedFoldersDialog(window)
+    dialog.show()
+    QApplication.processEvents()
+
+    heading = next(
+        label for label in dialog.findChildren(QLabel) if label.text() == "Protected folders"
+    )
+    assert heading.font().pixelSize() == 20
+    buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+    footer = [buttons[text] for text in ("Add folder…", "Remove selected", "Cancel", "Save")]
+    assert len({button.mapTo(dialog, QPoint(0, 0)).y() for button in footer}) == 1
+    body = dialog._empty_state.body_label
+    assert body.width() == dialog._empty_state.width() - 48
+    assert body.height() == body.heightForWidth(body.width())
+    dialog.close()
 
 
 def test_folder_picker_title_and_start_directory(window, tmp_path, monkeypatch) -> None:

@@ -897,11 +897,10 @@ class TestPerceptualMatchIntegration:
             assert result["exact_pairs"] == 1
             assert result["comparisons"] == 0
             assert 0 == 0
-            # Only one member of the exact group is signed (identical bytes
-            # mean identical content); no dense fingerprinting happens —
-            # one batch extraction call covers that file's signature
-            assert result["files_signed"] == 1
-            assert self._last_frame_mock.call_count == 1
+            # Both files share one exact group and have no compatible outside
+            # peer, so no perceptual decode is needed at all
+            assert result["files_signed"] == 0
+            assert self._last_frame_mock.call_count == 0
 
     def test_matching_disabled_skips_phase(self, tmp_path: Path) -> None:
         """matching.enabled=false performs no fingerprinting or comparison."""

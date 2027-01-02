@@ -689,14 +689,25 @@ class _ReviewPageMixin(WindowStateMixin):
         }
 
     def _request_page_sheets(self: Any, pairs: Sequence[dict[str, Any]]) -> set[int]:
-        """Load probes and queue sheets for every file in ``pairs``."""
+        """Load probes and queue sheets for every file in ``pairs``.
+
+        Byte-identical files share one sheet source, so the request list and
+        the returned source IDs hold one entry per exact group.
+        """
         self._load_probes_for_pairs(pairs)
-        ids = self._pair_file_ids(pairs)
-        for fid in ids:
-            file_row = self.files.get(fid)
-            if file_row is not None:
-                self.sheet_loader.request(file_row, self._duration(fid), priority=2)
-        return set(ids)
+        source_ids: list[int] = []
+        seen: set[int] = set()
+        for fid in self._pair_file_ids(pairs):
+            source_id = self._sheet_source_id(fid)
+            if source_id in seen:
+                continue
+            source_row = self.files.get(source_id) or self.files.get(fid)
+            if source_row is None:
+                continue
+            seen.add(source_id)
+            source_ids.append(source_id)
+            self.sheet_loader.request(source_row, self._duration(source_id), priority=2)
+        return set(source_ids)
 
     def _pair_file_ids(self: Any, comparisons: Sequence[dict[str, Any]]) -> list[int]:
         """Unique file ids in a page, in first-seen order."""
@@ -711,11 +722,12 @@ class _ReviewPageMixin(WindowStateMixin):
 
     def _sheet_missing(self: Any, file_row: dict[str, Any]) -> bool:
         """True when a sheet still needs rendering (not cached or failed)."""
-        if self.sheet_loader.cached_sheet(file_row) is not None:
-            return False
         if file_row.get("presence") != "present":
             return False
-        path = self.sheet_loader.sheets_dir / sheet_name(file_row)
+        source_row = self._sheet_source_row(file_row)
+        if self.sheet_loader.cached_sheet(source_row) is not None:
+            return False
+        path = self.sheet_loader.sheets_dir / sheet_name(source_row)
         attempts, last_fail = self.sheet_loader.failed.get(path, (0, 0.0))
         cooling_down = (
             attempts >= self.sheet_loader._max_attempts
@@ -767,7 +779,10 @@ class _ReviewPageMixin(WindowStateMixin):
     def _start_page_gate(self: Any, file_ids: Sequence[int], callback: Callable[[], None]) -> None:
         """Hold a page append until every one of its sheets is resolved."""
         self._page_gate_generation += 1
-        valid_ids = [fid for fid in file_ids if self.files.get(fid) is not None]
+        valid_ids = [
+            self._sheet_source_id(fid) for fid in file_ids if self.files.get(fid) is not None
+        ]
+        valid_ids = list(dict.fromkeys(valid_ids))
         self._page_gate_ids = set(valid_ids)
         self._page_gate_callback = callback
         if self._show_more_button is None:
@@ -892,8 +907,7 @@ class _ReviewPageMixin(WindowStateMixin):
         missing = [
             fid
             for fid in self._pair_file_ids(next_pairs)
-            if self.files.get(fid) is not None
-            and self.sheet_loader.cached_sheet(self.files[fid]) is None
+            if self.files.get(fid) is not None and self._sheet_missing(self.files[fid])
         ]
         if missing:
             # The next page is appended only when every sheet it will show
@@ -1312,18 +1326,20 @@ class _ReviewPageMixin(WindowStateMixin):
         if self._closing:
             return
         # Update every visible instance — a file may appear in multiple
-        # pairs/groups; resolving only the last-built card left the rest
-        # stuck on 'rendering…'
-        for card in self.cards.get(file_id, ()):
-            # Stale card refs (deleted C++ objects) must not abort the loop
-            with contextlib.suppress(RuntimeError):
-                card.set_sheet(sheet_path)
-        self._resolve_page_gate(file_id)
+        # pairs/groups, and exact copies share one rendered sheet; resolving
+        # only the last-built card left the rest stuck on 'rendering…'
+        for alias_id in self._sheet_alias_ids(file_id):
+            for card in self.cards.get(alias_id, ()):
+                # Stale card refs (deleted C++ objects) must not abort the loop
+                with contextlib.suppress(RuntimeError):
+                    card.set_sheet(sheet_path)
+            self._resolve_page_gate(alias_id)
 
     def _on_sheet_failed(self: Any, file_id: int) -> None:
         if self._closing:
             return
-        for card in self.cards.get(file_id, ()):
-            with contextlib.suppress(RuntimeError):
-                card.set_sheet_failed()
-        self._resolve_page_gate(file_id)
+        for alias_id in self._sheet_alias_ids(file_id):
+            for card in self.cards.get(alias_id, ()):
+                with contextlib.suppress(RuntimeError):
+                    card.set_sheet_failed()
+            self._resolve_page_gate(alias_id)

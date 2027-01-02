@@ -11,8 +11,10 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
+from PySide6.QtCore import QPoint  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,  # noqa: E402
+    QLabel,
 )
 
 import akin_video_finder.gui.app as gui_app  # noqa: E402
@@ -339,6 +341,29 @@ class TestLocateHelper:
 
 
 class TestRepairDialog:
+    def test_actions_share_one_row_with_close_and_heading_matches_other_dialogs(
+        self, tmp_path, qapp
+    ):
+        dialog = VideoToolSetupDialog(None, _found_health(tmp_path))
+        dialog.show()
+        QApplication.processEvents()
+
+        heading = next(
+            label for label in dialog.findChildren(QLabel) if label.text() == "FFmpeg setup"
+        )
+        assert heading.font().pixelSize() == 20
+        buttons = (
+            dialog.install_button,
+            dialog.locate_button,
+            dialog.download_button,
+            dialog.recheck_button,
+            dialog.close_button,
+        )
+        assert len({button.mapTo(dialog, QPoint(0, 0)).y() for button in buttons}) == 1
+        right = dialog.close_button.mapTo(dialog, QPoint(0, 0)).x() + dialog.close_button.width()
+        assert right <= dialog.width() - 20
+        dialog.close()
+
     def test_install_success_discovers_validates_and_emits(self, tmp_path, qapp, monkeypatch):
         found = _found_health(tmp_path)
         monkeypatch.setattr(tool_setup, "winget_executable", lambda: "winget")

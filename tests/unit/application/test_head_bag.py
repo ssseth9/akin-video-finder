@@ -320,3 +320,36 @@ class TestHeadBagStorage:
         assert row["algorithm_version"] == "headbag-v1-s90-f1-w16"
         assert repo.get_head_bag(2) is None
         repo.conn.close()
+
+
+class TestExactSiblingReuse:
+    def test_exact_group_decodes_once_and_caches_each_member(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = _BagRepo()
+        service = _service(repo)
+        calls: list[int] = []
+        hashes = [_hash(index) for index in range(20)]
+
+        def fake_decode(*args: Any, **kwargs: Any) -> list[bytes]:
+            calls.append(1)
+            return [bytes([h & 0xFF]) * 256 for h in hashes]
+
+        monkeypatch.setattr(pm, "extract_gray_window", fake_decode)
+        monkeypatch.setattr(pm, "frame_ahash", lambda frame, width, height: int(frame[0]))
+        monkeypatch.setattr(pm, "is_blank_frame", lambda frame, **kwargs: False)
+        rows = [_row(1, size=1000, mtime=5), _row(2, size=1000, mtime=7)]
+        result = PerceptualMatchResult()
+
+        bags = service._ensure_head_bags(rows, result, None, {1: 1, 2: 1})
+
+        assert calls == [1]
+        assert bags[1] == bags[2]
+        assert result.files_head_bagged == 2
+        assert {file_id for file_id, _payload in repo.writes} == {1, 2}
+
+        second = PerceptualMatchResult()
+        service._ensure_head_bags(rows, second, None, {1: 1, 2: 1})
+        assert calls == [1]
+        assert second.files_head_bagged == 0
+        assert second.head_bag_cache_hits == 2

@@ -25,6 +25,7 @@ from akin_video_finder.metadata.frames import (
     extract_gray_frames,
     frame_ahash,
     run_ffmpeg_bounded,
+    signature_timestamps,
 )
 
 FFMPEG = shutil.which("ffmpeg")
@@ -189,3 +190,11 @@ def test_reencoded_variant_hashes_near_identical(sample_video, tmp_path):
     assert close >= len(ha) - 1, (
         f"re-encode diverged: only {close}/{len(ha)} frames within hamming 10"
     )
+
+
+def test_sequential_frames_match_seeked_frames(sample_video):
+    timestamps = signature_timestamps(6.0, 8)
+    seeked = extract_gray_frames(sample_video, timestamps)
+    sequential = extract_gray_frames(sample_video, timestamps, sequential=True)
+    assert sequential == seeked
+    assert all(frame is not None for frame in sequential)

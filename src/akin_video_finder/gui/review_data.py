@@ -42,6 +42,8 @@ class _ReviewDataMixin(WindowStateMixin):
             # Render the page anyway: an empty database used to leave the
             # Result tab completely blank, which reads as a broken screen
             self.all_pairs = []
+            self._sheet_source: dict[int, int] = {}
+            self._sheet_aliases: dict[int, list[int]] = {}
             self.dismissed = set()
             self.dismiss_reasons = {}
             self._result_total_shown = 0
@@ -163,6 +165,62 @@ class _ReviewDataMixin(WindowStateMixin):
         """Rebuild ``all_pairs`` from the kept candidates and dismissals."""
         self.all_pairs = [c for c in self._candidates if not self._pair_dismissed(c)]
         self.all_pairs.sort(key=lambda c: -(c["match_fraction"] or 0))
+        self._rebuild_sheet_aliases()
+
+    def _rebuild_sheet_aliases(self: Any) -> None:
+        """Map byte-identical files to one sheet source.
+
+        Exact copies render the same frames, so one sheet serves every member
+        of the group. The map uses all current candidates, including pairs the
+        reviewer hid, because hidden copies still show in other pairs.
+        """
+        parent: dict[int, int] = {}
+
+        def find(node: int) -> int:
+            parent.setdefault(node, node)
+            while parent[node] != node:
+                parent[node] = parent[parent[node]]
+                node = parent[node]
+            return node
+
+        for comparison in getattr(self, "_candidates", ()):
+            if comparison.get("classification") != "EXACT":
+                continue
+            a, b = comparison["file_a_id"], comparison["file_b_id"]
+            if a not in self.files or b not in self.files:
+                continue
+            parent[find(a)] = find(b)
+
+        groups: dict[int, list[int]] = {}
+        for file_id in parent:
+            groups.setdefault(find(file_id), []).append(file_id)
+        source: dict[int, int] = {}
+        aliases: dict[int, list[int]] = {}
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+            canonical = min(members)
+            aliases[canonical] = sorted(members)
+            for file_id in members:
+                if file_id != canonical:
+                    source[file_id] = canonical
+        self._sheet_source = source
+        self._sheet_aliases = aliases
+
+    def _sheet_source_id(self: Any, file_id: int) -> int:
+        source: dict[int, int] = getattr(self, "_sheet_source", {})
+        return int(source.get(file_id, file_id))
+
+    def _sheet_source_row(self: Any, file_row: dict[str, Any]) -> dict[str, Any]:
+        source_id = self._sheet_source_id(file_row["id"])
+        if source_id == file_row["id"]:
+            return file_row
+        row: dict[str, Any] = self.files.get(source_id, file_row)
+        return row
+
+    def _sheet_alias_ids(self: Any, source_id: int) -> list[int]:
+        aliases: dict[int, list[int]] = getattr(self, "_sheet_aliases", {})
+        return list(aliases.get(source_id, [source_id]))
 
     def _update_db_status(self: Any) -> None:
         """Say what the database holds — and how it differs from the list."""

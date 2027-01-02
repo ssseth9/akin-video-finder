@@ -553,7 +553,8 @@ class CompareDialog(QDialog):
             # Take a cached sheet now rather than on first paint: the
             # paint would draw the placeholder before the (synchronous)
             # cache hit resolved, flashing black on every pair change
-            cached = self.mw.sheet_loader.cached_sheet(f)
+            source_row = self.mw._sheet_source_row(f)
+            cached = self.mw.sheet_loader.cached_sheet(source_row)
             if cached:
                 card.set_sheet_from_cache(cached)
             self._dialog_cards.append(card)
@@ -640,11 +641,18 @@ class CompareDialog(QDialog):
         change on a 12-file prefetch window.
         """
         loader = self.mw.sheet_loader
+        asked: set[int] = set()
         for c in self.pairs[self.index + 1 : self.index + ahead + 1]:
             for fid in (c["file_a_id"], c["file_b_id"]):
                 f = self.mw.files.get(fid)
-                if f and loader.cached_sheet(f) is None:
-                    loader.request(f, self.mw._duration(fid), priority=1)
+                if f is None:
+                    continue
+                source_row = self.mw._sheet_source_row(f)
+                if source_row["id"] in asked:
+                    continue
+                asked.add(source_row["id"])
+                if loader.cached_sheet(source_row) is None:
+                    loader.request(source_row, self.mw._duration(source_row["id"]), priority=1)
 
     def _move(self, delta: int, *, announce: bool = True) -> None:
         if not self.pairs:

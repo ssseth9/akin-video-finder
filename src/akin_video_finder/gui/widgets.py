@@ -251,7 +251,11 @@ class EmptyState(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 28, 24, 28)
         layout.setSpacing(10)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # Stretches center the content vertically without narrowing the body
+        # label to its word-wrapped size hint. A centered layout alignment made
+        # the label take the hint width, so a short sentence wrapped one word
+        # onto a second line inside a much wider dialog.
+        layout.addStretch(1)
         self.icon_label = QLabel()
         icon_size = 40
         pixmap = _icon(icon_name, icon_color or token("text_muted"), icon_size).pixmap(
@@ -280,6 +284,7 @@ class EmptyState(QWidget):
         self.actions_layout.setSpacing(8)
         self.actions_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addLayout(self.actions_layout)
+        layout.addStretch(1)
 
     def add_action(self, text: str, role: str, callback: Callable[[], None]) -> QPushButton:
         """Add an action button and return it."""

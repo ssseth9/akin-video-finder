@@ -29,6 +29,71 @@ SHEET_TILE_WIDTH = 320
 # seek lost the whole sheet. Separate outputs keep the survivors and let the
 # holes be retried one at a time.
 SHEET_TILE_BATCH = SHEET_COLUMNS
+# Short clips fit in one sequential decode. On a drive with slow single-queue
+# random reads, twelve seeked inputs cost far more than decoding the clip once
+# and selecting the same sample timestamps in order.
+_SEQUENTIAL_SHEET_MAX_SECONDS = 30.0
+
+
+def _render_sequential_sheet(
+    file_path: Path,
+    positions: list[float],
+    scale_pad: str,
+    columns: int,
+    tile_width: int,
+    tile_height: int,
+    ffmpeg_path: str,
+    tmp_path: Path,
+    timeout_seconds: int,
+) -> bool:
+    """Render a whole short-clip sheet in one sequential pass, or fail."""
+    tiles = len(positions)
+    parts = [
+        f"[0:V:0]split={tiles}" + "".join(f"[p{i}]" for i in range(tiles)),
+    ]
+    for index, position in enumerate(positions):
+        parts.append(
+            f"[p{index}]select=gte(t\\,{position:.3f}),trim=end_frame=1,{scale_pad}[t{index}]"
+        )
+    layout = "|".join(
+        f"{(i % columns) * tile_width}_{(i // columns) * tile_height}" for i in range(tiles)
+    )
+    parts.append(
+        "".join(f"[t{i}]" for i in range(tiles))
+        + f"xstack=inputs={tiles}:layout={layout}:fill=black[out]"
+    )
+    args = [
+        ffmpeg_path,
+        "-v",
+        "error",
+        "-y",
+        "-i",
+        str(file_path),
+        "-filter_complex",
+        ";".join(parts),
+        "-map",
+        "[out]",
+        "-frames:v",
+        "1",
+        "-max_muxing_queue_size",
+        "128",
+        "-an",
+        "-q:v",
+        "4",
+        str(tmp_path),
+    ]
+    try:
+        result = run_ffmpeg_bounded(args, int(max(5.0, timeout_seconds)))
+    except (subprocess.TimeoutExpired, OSError) as e:
+        logger.warning(f"Sequential contact sheet failed for {file_path}: {e}")
+        return False
+    if result.returncode != 0 or not tmp_path.exists() or tmp_path.stat().st_size == 0:
+        logger.warning(
+            f"Sequential contact sheet failed for {file_path}: "
+            f"{result.stderr.decode(errors='replace')[:200]}"
+        )
+        return False
+    return True
 
 
 def contact_sheet_timestamps(
@@ -133,6 +198,25 @@ def generate_contact_sheet(
     tile_paths = [tmp_dir / f"t{i}.png" for i in range(tiles)]
     tmp_path = output_path.with_name(output_path.name + ".tmp.jpg")
     try:
+        if (
+            duration_seconds > 0
+            and duration_seconds <= _SEQUENTIAL_SHEET_MAX_SECONDS
+            and not ffmpeg_pathological(str(file_path))
+        ):
+            if _render_sequential_sheet(
+                file_path,
+                positions,
+                scale_pad,
+                columns,
+                tile_width,
+                tile_height,
+                ffmpeg_path,
+                tmp_path,
+                timeout_seconds,
+            ):
+                tmp_path.replace(output_path)
+                return True
+            tmp_path.unlink(missing_ok=True)
         # One budget for the whole render. A batch that cannot produce its
         # tiles inside its slice is dropped rather than allowed to spend
         # everything and leave the sheet unfinished

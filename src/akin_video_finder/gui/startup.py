@@ -10,7 +10,7 @@ import threading
 import traceback
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from PySide6.QtCore import QEvent, QObject, Qt, QtMsgType, qInstallMessageHandler
 from PySide6.QtGui import QColor, QGuiApplication, QPalette
@@ -32,7 +32,83 @@ _TITLE_BAR_FILTER_APP: Any = None
 _SYSTEM_PALETTE: QPalette | None = None
 
 
-_crash_handle: Any = None
+# The crash log holds startup, exit, and fault entries only, so 1 MB with one
+# previous file is enough to keep the latest history.
+_CRASH_LOG_MAX_BYTES = 1024 * 1024
+_CRASH_LOG_BACKUP_COUNT = 1
+
+
+class _CrashLog:
+    """Append crash entries to one file and rotate it at a size cap.
+
+    faulthandler writes native faults through the same file descriptor, so a
+    rotation disables it, closes and renames the old file, opens a fresh one,
+    and enables faulthandler again on the new descriptor.
+    """
+
+    def __init__(self, path: Path, max_bytes: int, backup_count: int) -> None:
+        self._path = path
+        self._max_bytes = max_bytes
+        self._backup_count = backup_count
+        self._handle: TextIO | None = None
+        self._size = 0
+        self._native_enabled = False
+
+    def open(self) -> None:
+        self._handle = open(  # noqa: SIM115 - kept open for faulthandler
+            self._path, "a", encoding="utf-8", buffering=1
+        )
+        self._size = self._path.stat().st_size
+        faulthandler.enable(self._handle, all_threads=True)
+        self._native_enabled = True
+
+    def close(self) -> None:
+        if self._native_enabled:
+            faulthandler.disable()
+            self._native_enabled = False
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
+
+    def write(self, text: str) -> None:
+        if self._handle is None:
+            return
+        encoded_size = len(text.encode("utf-8"))
+        if self._size and self._size + encoded_size > self._max_bytes:
+            self._rotate()
+            if self._handle is None:
+                return
+        self._handle.write(text)
+        self._handle.flush()
+        self._size += encoded_size
+
+    def _rotate(self) -> None:
+        if self._native_enabled:
+            faulthandler.disable()
+            self._native_enabled = False
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
+        self._rotate_files()
+        self.open()
+
+    def _rotate_files(self) -> None:
+        try:
+            for index in range(self._backup_count, 1, -1):
+                source = self._backup_path(index - 1)
+                if source.exists():
+                    source.replace(self._backup_path(index))
+            self._path.replace(self._backup_path(1))
+        except OSError:
+            # Another process may hold the file open, or the directory may
+            # have turned read-only. Keep appending instead of losing entries.
+            pass
+
+    def _backup_path(self, index: int) -> Path:
+        return self._path.with_name(f"{self._path.name}.{index}")
+
+
+_crash_log: _CrashLog | None = None
 
 # The offscreen and minimal QPA plugins report every capability they do not
 # implement, and a PySide6 wheel without bundled fonts reports the missing
@@ -78,20 +154,18 @@ def _install_crash_logging(config: Config) -> Path:
     exception raised from a Qt slot or a worker thread. The log is separate
     from the normal scan log so a crash is not buried in sheet requests.
     """
-    global _crash_handle
+    global _crash_log
     path = _crash_log_path(config)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
         path = Path.home() / "akin-video-finder-crash.log"
-    _crash_handle = open(  # noqa: SIM115 - kept open for faulthandler
-        path, "a", encoding="utf-8", buffering=1
-    )
-    faulthandler.enable(_crash_handle, all_threads=True)
+    log = _CrashLog(path, _CRASH_LOG_MAX_BYTES, _CRASH_LOG_BACKUP_COUNT)
+    log.open()
+    _crash_log = log
 
     def write(text: str) -> None:
-        _crash_handle.write(text)
-        _crash_handle.flush()
+        log.write(text)
 
     def exception_hook(exc_type: type[BaseException], exc: BaseException, tb: Any) -> None:
         text = "".join(traceback.format_exception(exc_type, exc, tb))
@@ -133,7 +207,12 @@ def _install_crash_logging(config: Config) -> Path:
         f"\n[{datetime.now(UTC).isoformat()}] GUI START "
         f"version={__version__} cwd={Path.cwd()} argv={sys.argv}\n"
     )
-    atexit.register(lambda: write(f"[{datetime.now(UTC).isoformat()}] GUI CLEAN EXIT\n"))
+
+    def clean_exit() -> None:
+        write(f"[{datetime.now(UTC).isoformat()}] GUI CLEAN EXIT\n")
+        log.close()
+
+    atexit.register(clean_exit)
     return path
 
 

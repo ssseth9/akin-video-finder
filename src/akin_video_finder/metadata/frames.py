@@ -508,6 +508,7 @@ def extract_gray_frames(
     height: int = 16,
     crop: str | None = None,
     cancellation_token: CancellationToken | None = None,
+    sequential: bool = False,
 ) -> list[bytes | None]:
     """Extract frames at many timestamps in a single FFmpeg process.
 
@@ -519,6 +520,11 @@ def extract_gray_frames(
     a failed seek leaves its file missing and frame order can't shift
     (a concat graph would silently drop indexes).
 
+    ``sequential`` decodes the file once in order and selects each timestamp
+    from that pass. It is faster for short clips on drives where twelve
+    separate seeks cost more than one decode; callers keep it off for long
+    files, where a full decode is worse.
+
     Args:
         file_path: Video file path.
         timestamps_seconds: Seek positions to sample.
@@ -527,6 +533,7 @@ def extract_gray_frames(
         width: Output frame width.
         height: Output frame height.
         crop: Optional "crop=W:H:X:Y" filter token applied before scaling.
+        sequential: Decode once sequentially instead of seeking per sample.
 
     Returns:
         One entry per timestamp — width*height gray bytes, or None where
@@ -538,6 +545,57 @@ def extract_gray_frames(
         return results
     expected = width * height
     vf = f"{crop},scale={width}:{height}" if crop else f"scale={width}:{height}"
+
+    def _extract_sequential() -> list[bytes | None]:
+        parts = [
+            f"[0:v]{vf},split={n}" + "".join(f"[p{i}]" for i in range(n)),
+        ]
+        for i, timestamp in enumerate(timestamps_seconds):
+            parts.append(f"[p{i}]select=gte(t\\,{timestamp:.3f})[s{i}]")
+        args = [
+            ffmpeg_path,
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            str(file_path),
+            "-filter_complex",
+            ";".join(parts),
+        ]
+        timeout = max(timeout_seconds if timeout_seconds else 60, n * 10)
+        with tempfile.TemporaryDirectory(prefix="vd_frames_seq_") as tmp_dir:
+            out_paths = [Path(tmp_dir) / f"f{i}.raw" for i in range(n)]
+            for i, out_path in enumerate(out_paths):
+                args += [
+                    "-map",
+                    f"[s{i}]",
+                    "-frames:v",
+                    "1",
+                    "-max_muxing_queue_size",
+                    "128",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "gray",
+                    str(out_path),
+                ]
+            try:
+                run_ffmpeg_bounded(args, timeout, cancellation_token=cancellation_token)
+            except (subprocess.TimeoutExpired, OSError) as e:
+                logger.warning(f"Sequential frame extraction failed for {file_path}: {e}")
+                return [None] * n
+            frames_out: list[bytes | None] = [None] * n
+            for i, out_path in enumerate(out_paths):
+                if out_path.is_file():
+                    data = out_path.read_bytes()
+                    if len(data) == expected:
+                        frames_out[i] = data
+            return frames_out
+
+    if sequential and n > 1:
+        sequential_results = _extract_sequential()
+        if any(frame is not None for frame in sequential_results):
+            return sequential_results
 
     def _extract_batch(ts_slice: list[float], base: int) -> int:
         args = [ffmpeg_path, "-v", "error", "-y"]

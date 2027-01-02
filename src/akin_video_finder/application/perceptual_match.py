@@ -16,10 +16,12 @@ never treated as mathematical proof of identity; classes stay
 distinguishable from EXACT.
 """
 
+import bisect
 import hashlib
 import json
 import logging
 import re
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
@@ -225,6 +227,9 @@ _OFFSET_MAX_SHIFT_SECONDS = 180
 # fraction of the longer one before a probe candidate is even considered.
 _OFFSET_MAX_DURATION_GAP = 300.0
 _OFFSET_MIN_DURATION_SECONDS = 30.0
+# Short files fit in one sequential decode. Twelve seeked inputs cost more
+# on a drive with slow single-queue random reads than decoding the clip once.
+_SEQUENTIAL_SIGNATURE_MAX_SECONDS = 30.0
 # A head bag shorter than this describes no lead-in at all: treat it as a
 # failed extraction rather than caching something that can never match
 _HEAD_BAG_MIN_FRAMES = 4
@@ -573,6 +578,13 @@ class _StoredOffsetVerdict:
 
 
 @dataclass
+class _LeadFlight:
+    """One in-progress lead-window decode that other probes can wait on."""
+
+    event: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass
 class PerceptualMatchResult:
     """Statistics from a perceptual matching pass."""
 
@@ -687,6 +699,8 @@ class PerceptualMatchService:
         # file_id -> head-window frames (1fps gray), decoded once per scan:
         # the shift an ad leaves behind belongs to the file, not the pair
         self._lead_cache: dict[int, list[bytes]] = {}
+        self._lead_lock = threading.Lock()
+        self._lead_inflight: dict[int, _LeadFlight] = {}
         # Pairs a timeline shift hid from every index-aligned stage. Their
         # verdict is recorded directly — dense fingerprints cannot compare
         # frames that never line up
@@ -790,7 +804,10 @@ class PerceptualMatchService:
         # new mtime) must not inherit a stale one
         self._crop_cache = {}
         self._lead_cache = {}
+        self._lead_lock = threading.Lock()
+        self._lead_inflight = {}
         self._offset_hits = []
+        self._audio = {}
 
         # Files eligible for matching: present, probed OK, has video, duration
         # known — and under a root that was reachable in this scan
@@ -805,7 +822,15 @@ class PerceptualMatchService:
         # but they are not compared perceptually against each other.
         exact_group_of = self._exact_pair_map(scan_id)
 
-        # Sparse content signatures for every eligible file (cheap: a few
+        # Drop files that cannot have a non-exact, non-dismissed peer inside
+        # the duration gate before any decode starts. The gate cannot pass
+        # for them, so no index could ever propose a reusable pair.
+        files = self._files_with_compatible_peers(files, exact_group_of)
+        if len(files) < 2:
+            self.repository.commit()
+            return result
+
+        # Sparse content signatures for every active file (cheap: a few
         # frames hashed once, then cached by file identity). Byte-identical
         # files share content, so only one member per exact group is signed.
         signatures = self._ensure_signatures(files, result, exact_group_of, cancellation_token)
@@ -815,25 +840,52 @@ class PerceptualMatchService:
                 self.repository.commit()
                 return result
 
-        # Dense head-window hashes. The only candidate signal that survives a
-        # prepended advert, and cached by file identity, so only the first
-        # scan after a version bump decodes the library
-        head_bags: dict[int, tuple[int, ...]] = {}
-        if self.config.head_bag_enabled:
-            head_bags = self._ensure_head_bags(files, result, cancellation_token)
-            if cancellation_token and cancellation_token.is_cancelled():
-                self.repository.commit()
-                return result
-
+        pruned_pairs: set[tuple[int, int]] = set()
         # Candidate blocking: only pairs whose sparse signatures show real
-        # overlap proceed to dense fingerprint extraction and comparison
+        # overlap proceed to dense fingerprint extraction and comparison.
+        # Head bags run afterwards, only for files that still have an offset
+        # probe peer left after this stage.
         pairs = self._generate_candidate_pairs(
             files,
             signatures,
             exact_group_of,
             result,
             cancellation_token,
-            head_bags,
+            pruned_pairs=pruned_pairs,
+            collect_offset_probes=False,
+        )
+        if cancellation_token and cancellation_token.is_cancelled():
+            self.repository.commit()
+            return result
+
+        by_id = {f["id"]: f for f in files}
+        bag_hits: dict[tuple[int, int], int] = {}
+        if self.config.head_bag_enabled:
+            needed_files = self._files_needing_head_bags(files, pairs, exact_group_of)
+            head_bags: dict[int, tuple[int, ...]] = {}
+            if needed_files:
+                head_bags = self._ensure_head_bags(
+                    needed_files, result, cancellation_token, exact_group_of
+                )
+            if cancellation_token and cancellation_token.is_cancelled():
+                self.repository.commit()
+                return result
+            bag_hits = self._head_bag_hits(head_bags)
+            if bag_hits:
+                bag_dropped = self._pairs_below_duration_gate(bag_hits, by_id)
+                if bag_dropped:
+                    pruned_pairs.update(bag_dropped)
+                    result.duration_pruned = len(pruned_pairs)
+                    bag_hits = {
+                        key: hits for key, hits in bag_hits.items() if key not in bag_dropped
+                    }
+        self._collect_offset_probes(
+            bag_hits,
+            by_id,
+            pairs,
+            exact_group_of,
+            result,
+            cancellation_token,
         )
         result.candidate_pairs = len(pairs)
         result.candidate_files = len({f["id"] for a, b, _ in pairs for f in (a, b)})
@@ -881,21 +933,13 @@ class PerceptualMatchService:
                 self.repository.commit()
                 return result
 
-        # Audio signatures for pairs being compared and for offset hits —
-        # the VERY_LIKELY divergence gate. Reused pairs keep the audio
-        # distance that was part of their stored verdict.
-        if self.config.audio_enabled:
-            self._audio = self._ensure_audio(live_pairs + offset_pairs, result, cancellation_token)
-            if cancellation_token and cancellation_token.is_cancelled():
-                self.repository.commit()
-                return result
-
         # Verdicts for pairs a timeline shift hid from every index-aligned
         # stage. They never became candidates, so nothing else can record
         # them — and a scan with no ordinary candidates can still have them.
-        # Audio is ready now, so the shift verdict can apply the gate.
         for file_short, file_long, probe in self._offset_hits:
-            self._record_offset_hit(scan_id, file_short, file_long, probe, result)
+            self._record_offset_hit(
+                scan_id, file_short, file_long, probe, result, cancellation_token
+            )
 
         for file_a, file_b, verdict in cached_pairs:
             self._record_cached_pair(scan_id, file_a, file_b, verdict, result)
@@ -925,7 +969,15 @@ class PerceptualMatchService:
                     message=f"Comparing {i + 1}/{len(live_pairs)}",
                 )
             )
-            self._compare_pair(scan_id, file_a, file_b, is_trim, fingerprints, result)
+            self._compare_pair(
+                scan_id,
+                file_a,
+                file_b,
+                is_trim,
+                fingerprints,
+                result,
+                cancellation_token,
+            )
             result.comparisons += 1
             # Each comparison is CPU-bound; release the write lock between
             # pairs so review actions are not starved behind a long batch.
@@ -982,6 +1034,134 @@ class PerceptualMatchService:
             parent.setdefault(b, b)
             parent[find(a)] = find(b)
         return {file_id: find(file_id) for file_id in parent}
+
+    def _pair_is_dismissed(self, file_a: dict[str, Any], file_b: dict[str, Any]) -> bool:
+        """Whether a reviewer already rejected this exact path pair."""
+        key_a = self._key_by_id.get(file_a["id"]) or file_a.get("normalized_path_key") or ""
+        key_b = self._key_by_id.get(file_b["id"]) or file_b.get("normalized_path_key") or ""
+        return bool(key_a and key_b and tuple(sorted((key_a, key_b))) in self._dismissed)
+
+    def _files_with_compatible_peers(
+        self,
+        files: list[dict[str, Any]],
+        exact_group_of: dict[int, int],
+    ) -> list[dict[str, Any]]:
+        """Keep only files that can pass the duration gate with another file.
+
+        The gate is a work filter. A file with no non-exact, non-dismissed peer
+        inside the ratio window cannot become a pair, so signing it or decoding
+        its head bag can never pay off. Sorted durations keep this cheap for
+        large libraries.
+        """
+        if len(files) < 2:
+            return []
+        ratio = self.config.min_duration_ratio
+        entries = sorted(
+            ((float(row.get("_duration") or 0.0), row) for row in files),
+            key=lambda item: item[0],
+        )
+        durations = [duration for duration, _row in entries]
+        group_durations: dict[int, list[float]] = {}
+        for duration, row in entries:
+            gid = exact_group_of.get(row["id"])
+            if gid is not None:
+                group_durations.setdefault(gid, []).append(duration)
+        epsilon = 1e-9
+        active: set[int] = set()
+        for duration, row in entries:
+            if duration <= 0 or ratio <= 0:
+                lo_value, hi_value = 0.0, float("inf")
+            else:
+                lo_value, hi_value = duration * ratio, duration / ratio
+                if lo_value > hi_value:
+                    continue
+            lo = bisect.bisect_left(durations, lo_value - epsilon)
+            hi = bisect.bisect_right(durations, hi_value + epsilon)
+            if hi - lo <= 0:
+                continue
+            gid = exact_group_of.get(row["id"])
+            if gid is None:
+                same_group = 1
+            else:
+                group_values = group_durations.get(gid, [])
+                same_group = bisect.bisect_right(
+                    group_values, hi_value + epsilon
+                ) - bisect.bisect_left(group_values, lo_value - epsilon)
+            if hi - lo - same_group <= 0:
+                continue
+            for index in range(lo, hi):
+                other = entries[index][1]
+                if other["id"] == row["id"]:
+                    continue
+                other_gid = exact_group_of.get(other["id"])
+                if gid is not None and other_gid == gid:
+                    continue
+                if self._pair_is_dismissed(row, other):
+                    continue
+                if not self._duration_ratio_allows(row, other):
+                    continue
+                active.add(row["id"])
+                break
+        return [row for row in files if row["id"] in active]
+
+    def _files_needing_head_bags(
+        self,
+        files: list[dict[str, Any]],
+        pairs: list[tuple[dict[str, Any], dict[str, Any], bool]],
+        exact_group_of: dict[int, int],
+    ) -> list[dict[str, Any]]:
+        """Files with at least one offset-probe peer not already compared.
+
+        A head bag is only an offset-probe index. Once every possible peer of a
+        file is already in the verified signature pairs, a new bag cannot add a
+        pair. The offset preconditions (minimum duration, maximum gap, ratio,
+        exact groups, dismissals, compared pairs) are applied here so the
+        decode is skipped for files that cannot reach the probe.
+        """
+        compared = {tuple(sorted((file_a["id"], file_b["id"]))) for file_a, file_b, _ in pairs}
+        ratio = self.config.min_duration_ratio
+        entries = sorted(
+            (
+                (float(row.get("_duration") or 0.0), row)
+                for row in files
+                if float(row.get("_duration") or 0.0) >= _OFFSET_MIN_DURATION_SECONDS
+            ),
+            key=lambda item: item[0],
+        )
+        durations = [duration for duration, _row in entries]
+        epsilon = 1e-9
+        needed: set[int] = set()
+        for duration, row in entries:
+            ratio_lo = duration * ratio if ratio > 0 else 0.0
+            ratio_hi = duration / ratio if ratio > 0 else float("inf")
+            lo_value = max(
+                _OFFSET_MIN_DURATION_SECONDS,
+                ratio_lo,
+                duration - _OFFSET_MAX_DURATION_GAP,
+            )
+            hi_value = min(ratio_hi, duration + _OFFSET_MAX_DURATION_GAP)
+            if lo_value > hi_value:
+                continue
+            lo = bisect.bisect_left(durations, lo_value - epsilon)
+            hi = bisect.bisect_right(durations, hi_value + epsilon)
+            gid = exact_group_of.get(row["id"])
+            for index in range(lo, hi):
+                other = entries[index][1]
+                if other["id"] == row["id"]:
+                    continue
+                other_gid = exact_group_of.get(other["id"])
+                if gid is not None and other_gid == gid:
+                    continue
+                key = tuple(sorted((row["id"], other["id"])))
+                if key in compared:
+                    continue
+                if self._pair_is_dismissed(row, other):
+                    continue
+                if not self._duration_ratio_allows(row, other):
+                    continue
+                needed.add(row["id"])
+                break
+        return [row for row in files if row["id"] in needed]
 
     def _ensure_signatures(
         self,
@@ -1091,6 +1271,7 @@ class PerceptualMatchService:
                     height=self.config.frame_height,
                     crop=crop,
                     cancellation_token=cancellation_token,
+                    sequential=duration <= _SEQUENTIAL_SIGNATURE_MAX_SECONDS,
                 )
                 break
             except ScanInterruptedError:
@@ -1142,7 +1323,59 @@ class PerceptualMatchService:
         result: PerceptualMatchResult,
         cancellation_token: CancellationToken | None,
         head_bags: dict[int, tuple[int, ...]] | None = None,
+        pruned_pairs: set[tuple[int, int]] | None = None,
+        collect_offset_probes: bool = True,
     ) -> list[tuple[dict[str, Any], dict[str, Any], bool]]:
+        """Generate signature pairs and optionally finish the offset stage.
+
+        ``head_bags`` is kept for callers that supply bags directly and for the
+        duration-gate tests. The scan itself calls this for signature pairs
+        first, then decides which files still need a head bag, so files with
+        no remaining offset-probe peer never decode one.
+        """
+        by_id = {f["id"]: f for f in files}
+        pairs, signature_dropped = self._generate_signature_pairs(
+            files,
+            signatures,
+            exact_group_of,
+            result,
+            cancellation_token,
+            by_id,
+        )
+        all_dropped = set(pruned_pairs or ())
+        all_dropped.update(signature_dropped)
+        bag_hits: dict[tuple[int, int], int] = {}
+        if head_bags is not None:
+            bag_hits = self._head_bag_hits(head_bags)
+            if bag_hits:
+                bag_dropped = self._pairs_below_duration_gate(bag_hits, by_id)
+                all_dropped.update(bag_dropped)
+                bag_hits = {key: hits for key, hits in bag_hits.items() if key not in bag_dropped}
+        if collect_offset_probes:
+            self._collect_offset_probes(
+                bag_hits,
+                by_id,
+                pairs,
+                exact_group_of,
+                result,
+                cancellation_token,
+            )
+        if pruned_pairs is not None:
+            pruned_pairs.update(all_dropped)
+            result.duration_pruned = len(pruned_pairs)
+        else:
+            result.duration_pruned = len(all_dropped)
+        return pairs
+
+    def _generate_signature_pairs(
+        self,
+        files: list[dict[str, Any]],
+        signatures: dict[int, SignatureData],
+        exact_group_of: dict[int, int],
+        result: PerceptualMatchResult,
+        cancellation_token: CancellationToken | None,
+        by_id: dict[int, dict[str, Any]],
+    ) -> tuple[list[tuple[dict[str, Any], dict[str, Any], bool]], set[tuple[int, int]]]:
         """Content-signature-gated candidate pair generation.
 
         An inverted index over 16-bit bands of the per-frame perceptual
@@ -1155,8 +1388,6 @@ class PerceptualMatchService:
         fingerprints and timeline comparison. This replaces duration
         blocking, which cannot discriminate in large collections.
         """
-        by_id = {f["id"]: f for f in files}
-
         # Inverted index: (band index, 16-bit band) -> file ids
         prefix_index: dict[tuple[int, int], set[int]] = {}
         for file_id, sig in signatures.items():
@@ -1177,23 +1408,14 @@ class PerceptualMatchService:
         )
         del prefix_index
 
-        # The head-window index proposes pairs of its own — a copy behind a
-        # prepended advert shares its opening frames but no sparse sample —
-        # so it joins the duration gate below instead of being filtered
-        # later, after the dense stages have already run.
-        bag_hits = self._head_bag_hits(head_bags or {})
-
-        # Duration gate. Everything the indexes proposed passes one number
+        # Duration gate. Everything the index proposed passes one number
         # before a single frame is decoded: a pair whose shorter copy is
         # under ``matching.min_duration_ratio`` of the longer one cannot be a
         # duplicate of it, and comparing one is the most expensive work a
-        # scan can do for no return. Applied to the union rather than per
-        # index, so a pair two indexes proposed is counted once.
-        duration_dropped = self._pairs_below_duration_gate(candidate_set | set(bag_hits), by_id)
+        # scan can do for no return.
+        duration_dropped = self._pairs_below_duration_gate(candidate_set, by_id)
         if duration_dropped:
-            result.duration_pruned = len(duration_dropped)
             candidate_set.difference_update(duration_dropped)
-            bag_hits = {key: hits for key, hits in bag_hits.items() if key not in duration_dropped}
 
         # Sorted for determinism: identical inputs must produce identical
         # comparison order, scores and stored evidence
@@ -1211,7 +1433,7 @@ class PerceptualMatchService:
                 if cancellation_token:
                     cancellation_token.wait_if_paused()
                     if cancellation_token.is_cancelled():
-                        return []
+                        return [], duration_dropped
                 self._emit_progress(
                     ProgressEvent(
                         phase="blocking",
@@ -1244,7 +1466,7 @@ class PerceptualMatchService:
                 if cancellation_token:
                     cancellation_token.wait_if_paused()
                     if cancellation_token.is_cancelled():
-                        return []
+                        return [], duration_dropped
                 self._emit_progress(
                     ProgressEvent(
                         phase="verifying",
@@ -1264,23 +1486,13 @@ class PerceptualMatchService:
                 * min(file_a["_duration"], file_b["_duration"]),
             )
             is_trim = abs(file_a["_duration"] - file_b["_duration"]) > tolerance
-            ka = self._key_by_id.get(file_a["id"], "")
-            kb = self._key_by_id.get(file_b["id"], "")
-            if tuple(sorted((ka, kb))) in self._dismissed:
+            if self._pair_is_dismissed(file_a, file_b):
                 continue  # reviewer marked this pair a false positive
             if file_a["_duration"] <= file_b["_duration"]:
                 pairs.append((file_a, file_b, is_trim))
             else:
                 pairs.append((file_b, file_a, is_trim))
-        self._collect_offset_probes(
-            bag_hits,
-            by_id,
-            pairs,
-            exact_group_of,
-            result,
-            cancellation_token,
-        )
-        return pairs
+        return pairs, duration_dropped
 
     def _duration_ratio_allows(self, file_a: dict[str, Any], file_b: dict[str, Any]) -> bool:
         """Whether two files are close enough in length to be worth comparing.
@@ -1328,6 +1540,7 @@ class PerceptualMatchService:
         files: list[dict[str, Any]],
         result: PerceptualMatchResult,
         cancellation_token: CancellationToken | None,
+        exact_group_of: dict[int, int] | None = None,
     ) -> dict[int, tuple[int, ...]]:
         """Dense opening-minute hashes per file, cached by identity.
 
@@ -1335,26 +1548,59 @@ class PerceptualMatchService:
         second rather than by fraction of each file's own duration. One
         sequential decode per file, so the first scan after a version bump
         pays for the library and later scans read the cache.
+
+        Byte-identical siblings share one bag decode. Every active sibling
+        still gets its own cache row and bag entry, so which file ID reaches
+        the offset probe does not change.
         """
         bags: dict[int, tuple[int, ...]] = {}
-        pending: list[dict[str, Any]] = []
+        groups: dict[tuple[str, int], list[dict[str, Any]]] = {}
         for file_row in files:
-            cached = self.repository.get_head_bag(file_row["id"])
-            if (
-                cached
-                and cached["file_size"] == file_row["size"]
-                and cached["mtime_ns"] == file_row["mtime_ns"]
-                and cached["algorithm_version"] == self._bag_version
-            ):
-                result.head_bag_cache_hits += 1
-                bags[file_row["id"]] = _unpack_hashes(cached["hashes"])
-            else:
-                pending.append(file_row)
+            gid = exact_group_of.get(file_row["id"]) if exact_group_of else None
+            key = ("g", gid) if gid is not None else ("f", file_row["id"])
+            groups.setdefault(key, []).append(file_row)
+
+        pending: list[dict[str, Any]] = []
+        pending_members: dict[int, list[dict[str, Any]]] = {}
+        for _key, members in groups.items():
+            cached_hashes: tuple[int, ...] | None = None
+            cached_ids: set[int] = set()
+            for file_row in members:
+                cached = self.repository.get_head_bag(file_row["id"])
+                if (
+                    cached
+                    and cached["file_size"] == file_row["size"]
+                    and cached["mtime_ns"] == file_row["mtime_ns"]
+                    and cached["algorithm_version"] == self._bag_version
+                ):
+                    cached_hashes = cached_hashes or _unpack_hashes(cached["hashes"])
+                    cached_ids.add(file_row["id"])
+            if cached_hashes is not None:
+                payload = b"".join(value.to_bytes(8, "little") for value in cached_hashes)
+                for file_row in members:
+                    bags[file_row["id"]] = cached_hashes
+                    result.head_bag_cache_hits += 1
+                    if file_row["id"] not in cached_ids:
+                        self.repository.upsert_head_bag(
+                            file_row["id"],
+                            self._bag_version,
+                            self.config.head_bag_seconds,
+                            payload,
+                            file_row["size"],
+                            file_row["mtime_ns"],
+                        )
+                continue
+            source = members[0]
+            pending.append(source)
+            pending_members[source["id"]] = members
         if not pending:
+            if hasattr(self.repository, "commit"):
+                self.repository.commit()
             return bags
 
-        total = len(pending)
-        for done, file_row, future in self._extract_in_pool(
+        total = sum(len(members) for members in pending_members.values())
+        assigned = 0
+        for _done, file_row, future in self._extract_in_pool(
             pending,
             lambda f: self._extract_head_bag(f, cancellation_token),
             cancellation_token,
@@ -1365,16 +1611,20 @@ class PerceptualMatchService:
             if error is not None:
                 result.errors.append(error)
                 continue
-            result.files_head_bagged += 1
-            bags[file_row["id"]] = hashes
-            self.repository.upsert_head_bag(
-                file_row["id"],
-                self._bag_version,
-                self.config.head_bag_seconds,
-                b"".join(value.to_bytes(8, "little") for value in hashes),
-                file_row["size"],
-                file_row["mtime_ns"],
-            )
+            members = pending_members[file_row["id"]]
+            payload = b"".join(value.to_bytes(8, "little") for value in hashes)
+            for member in members:
+                bags[member["id"]] = hashes
+                result.files_head_bagged += 1
+                self.repository.upsert_head_bag(
+                    member["id"],
+                    self._bag_version,
+                    self.config.head_bag_seconds,
+                    payload,
+                    member["size"],
+                    member["mtime_ns"],
+                )
+            assigned += len(members)
             # Commit per file: extraction is slow, so an open transaction
             # would keep SQLite's single writer slot for minutes.
             if hasattr(self.repository, "commit"):
@@ -1382,10 +1632,10 @@ class PerceptualMatchService:
             self._emit_progress(
                 ProgressEvent(
                     phase="headbag",
-                    completed_count=done,
+                    completed_count=min(assigned, total),
                     total_count=total,
                     current_path=file_row["original_path"],
-                    message=f"Matching starts {done}/{total}",
+                    message=f"Matching starts {min(assigned, total)}/{total}",
                 )
             )
         if hasattr(self.repository, "commit"):
@@ -1582,10 +1832,14 @@ class PerceptualMatchService:
         # Pairs are stored shorter-first, so comparing them in that order
         # would miss the already-compared ones and probe them again
         compared = {tuple(sorted((file_a["id"], file_b["id"]))) for file_a, file_b, _ in pairs}
-        verdicts = self.repository.get_offset_verdicts(
-            _OFFSET_VERDICT_VERSION, self._offset_verdict_version
-        )
-        recheck = self._offset_pairs_to_recheck(compared, verdicts, by_id, exact_group_of)
+        get_verdicts = getattr(self.repository, "get_offset_verdicts", None)
+        get_hit_pairs = getattr(self.repository, "get_offset_probe_hit_pairs", None)
+        if get_verdicts is None or get_hit_pairs is None:
+            verdicts: dict[tuple[int, int], dict[str, Any]] = {}
+            recheck: list[tuple[int, int]] = []
+        else:
+            verdicts = get_verdicts(_OFFSET_VERDICT_VERSION, self._offset_verdict_version)
+            recheck = self._offset_pairs_to_recheck(compared, verdicts, by_id, exact_group_of)
         if not recheck and not bag_hits:
             return
         recheck_set = set(recheck)
@@ -1607,9 +1861,7 @@ class PerceptualMatchService:
             group_a = exact_group_of.get(key[0])
             if group_a is not None and group_a == exact_group_of.get(key[1]):
                 continue  # already proven byte-identical
-            key_a = self._key_by_id.get(key[0], "")
-            key_b = self._key_by_id.get(key[1], "")
-            if key_a and key_b and tuple(sorted((key_a, key_b))) in self._dismissed:
+            if self._pair_is_dismissed(file_a, file_b):
                 continue  # reviewer already called this pair a false positive
             verdict = verdicts.get(key)
             if verdict is not None:
@@ -1644,60 +1896,98 @@ class PerceptualMatchService:
         # looking at, and re-testing one costs what testing a new pair costs
         probe_pairs: list[tuple[int, int]] = list(recheck)
         probe_pairs += [(id_a, id_b) for _strength, _gap, id_a, id_b in head_candidates]
-        for index, (id_a, id_b) in enumerate(probe_pairs):
-            if cancellation_token:
-                cancellation_token.wait_if_paused()
-                if cancellation_token.is_cancelled():
-                    return
+        if not probe_pairs:
+            return
+        total_probes = len(probe_pairs)
+        workers = max(1, self.config.signature_workers)
+
+        def run_probe(item: tuple[int, tuple[int, int]]) -> tuple[int, Any, bool, Any]:
+            index, (id_a, id_b) = item
             file_a, file_b = by_id[id_a], by_id[id_b]
             if file_a["_duration"] >= file_b["_duration"]:
                 file_long, file_short = file_a, file_b
             else:
                 file_long, file_short = file_b, file_a
-            # Both halves of the pair belong in the log: "checking 37/400"
-            # says how far along the phase is, never what it is looking at
-            # One-based: the event names the pair being probed, so the first
-            # of eleven reads "1/11" while it runs, not "0/11" — a zero on a
-            # phase whose units take minutes reads as a scan that has not
-            # started. It also makes the phase's result row count every pair
-            # it probed instead of stopping one short.
-            self._emit_progress(
-                ProgressEvent(
-                    phase="offset",
-                    completed_count=index + 1,
-                    total_count=len(probe_pairs),
-                    current_path=file_long["original_path"],
-                    peer_path=file_short["original_path"],
-                    message=f"Offset check {index + 1:,}/{len(probe_pairs):,}",
-                )
-            )
             while True:
+                if cancellation_token:
+                    cancellation_token.wait_if_paused()
+                    if cancellation_token.is_cancelled():
+                        return index, None, False, None
                 try:
                     probe, decided, evidence = self._probe_timeline_offset_with_verdict(
                         file_long, file_short, cancellation_token
                     )
-                    break
+                    return index, probe, decided, evidence
                 except ScanInterruptedError:
                     if cancellation_token is None:
                         raise
                     cancellation_token.wait_if_paused()
                     if cancellation_token.is_cancelled():
-                        return
-            result.offset_probes += 1
-            if probe is not None:
-                result.offset_probe_hits += 1
-                self._offset_hits.append((file_short, file_long, probe))
-            elif decided:
-                self.repository.save_offset_verdict(
-                    id_a,
-                    id_b,
-                    self._offset_verdict_version,
-                    file_a["size"],
-                    file_a["mtime_ns"],
-                    file_b["size"],
-                    file_b["mtime_ns"],
-                    json.dumps(evidence) if evidence is not None else None,
-                )
+                        return index, None, False, None
+
+        completed: dict[int, tuple[Any, bool, Any]] = {}
+        flush_index = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            items = list(enumerate(probe_pairs))
+            for _item, future in _bounded_completed(
+                pool,
+                items,
+                run_probe,
+                cancellation_token,
+                workers * 2,
+            ):
+                index, probe, decided, evidence = future.result()
+                completed[index] = (probe, decided, evidence)
+                while flush_index in completed:
+                    if cancellation_token:
+                        cancellation_token.wait_if_paused()
+                        if cancellation_token.is_cancelled():
+                            return
+                    probe, decided, evidence = completed.pop(flush_index)
+                    id_a, id_b = probe_pairs[flush_index]
+                    file_a, file_b = by_id[id_a], by_id[id_b]
+                    if file_a["_duration"] >= file_b["_duration"]:
+                        file_long, file_short = file_a, file_b
+                    else:
+                        file_long, file_short = file_b, file_a
+                    # Both halves of the pair belong in the log: "checking
+                    # 37/400" says how far along the phase is, never what it is
+                    # looking at. One-based: the event names the pair being
+                    # probed, so the first of eleven reads "1/11" while it runs,
+                    # not "0/11" — a zero on a phase whose units take minutes
+                    # reads as a scan that has not started. It also makes the
+                    # phase's result row count every pair it probed instead of
+                    # stopping one short.
+                    self._emit_progress(
+                        ProgressEvent(
+                            phase="offset",
+                            completed_count=flush_index + 1,
+                            total_count=total_probes,
+                            current_path=file_long["original_path"],
+                            peer_path=file_short["original_path"],
+                            message=f"Offset check {flush_index + 1:,}/{total_probes:,}",
+                        )
+                    )
+                    result.offset_probes += 1
+                    if probe is not None:
+                        result.offset_probe_hits += 1
+                        self._offset_hits.append((file_short, file_long, probe))
+                    elif decided:
+                        save_verdict = getattr(self.repository, "save_offset_verdict", None)
+                        if save_verdict is not None:
+                            save_verdict(
+                                id_a,
+                                id_b,
+                                self._offset_verdict_version,
+                                file_a["size"],
+                                file_a["mtime_ns"],
+                                file_b["size"],
+                                file_b["mtime_ns"],
+                                json.dumps(evidence) if evidence is not None else None,
+                            )
+                    flush_index += 1
+                if cancellation_token and cancellation_token.is_cancelled():
+                    return
 
     @staticmethod
     def _verdict_is_current(
@@ -1949,24 +2239,58 @@ class PerceptualMatchService:
         """The file's head window at 1fps, decoded once per scan.
 
         Cached by file id: one file takes part in many candidate pairs, and
-        the shift it carries belongs to the file, not to the pair.
+        the shift it carries belongs to the file, not to the pair. Concurrent
+        probes that share a file wait on one decode; a returned empty list is
+        a failed decode and is shared too, so a bad file is not retried for
+        every pair.
         """
         file_id = file_row["id"]
-        cached = self._lead_cache.get(file_id)
-        if cached is None:
-            cached = extract_gray_window(
-                Path(file_row["original_path"]),
-                start_seconds=0.0,
-                window_seconds=min(_OFFSET_LEADIN_SECONDS, file_row["_duration"]),
-                fps=_OFFSET_LEADIN_FPS,
-                width=_OFFSET_PROBE_SIZE,
-                height=_OFFSET_PROBE_SIZE,
-                ffmpeg_path=self.config.ffmpeg_path,
-                timeout_seconds=max(self.config.frame_timeout_seconds, 120),
-                cancellation_token=cancellation_token,
-            )
-            self._lead_cache[file_id] = cached
-        return cached
+        while True:
+            cached = self._lead_cache.get(file_id)
+            if cached is not None:
+                return cached
+            with self._lead_lock:
+                cached = self._lead_cache.get(file_id)
+                if cached is not None:
+                    return cached
+                flight = self._lead_inflight.get(file_id)
+                owner = flight is None
+                if owner:
+                    flight = _LeadFlight()
+                    self._lead_inflight[file_id] = flight
+            if owner:
+                assert flight is not None
+                try:
+                    frames = extract_gray_window(
+                        Path(file_row["original_path"]),
+                        start_seconds=0.0,
+                        window_seconds=min(_OFFSET_LEADIN_SECONDS, file_row["_duration"]),
+                        fps=_OFFSET_LEADIN_FPS,
+                        width=_OFFSET_PROBE_SIZE,
+                        height=_OFFSET_PROBE_SIZE,
+                        ffmpeg_path=self.config.ffmpeg_path,
+                        timeout_seconds=max(self.config.frame_timeout_seconds, 120),
+                        cancellation_token=cancellation_token,
+                    )
+                except BaseException:
+                    with self._lead_lock:
+                        if self._lead_inflight.get(file_id) is flight:
+                            self._lead_inflight.pop(file_id, None)
+                    flight.event.set()
+                    raise
+                with self._lead_lock:
+                    self._lead_cache[file_id] = frames
+                    if self._lead_inflight.get(file_id) is flight:
+                        self._lead_inflight.pop(file_id, None)
+                flight.event.set()
+                return frames
+
+            assert flight is not None
+            while not flight.event.wait(0.1):
+                if cancellation_token:
+                    cancellation_token.wait_if_paused()
+                    if cancellation_token.is_cancelled():
+                        raise ScanInterruptedError("Scan cancelled")
 
     def _measure_lead_offset(
         self, lead_long: list[bytes], lead_short: list[bytes]
@@ -2077,12 +2401,35 @@ class PerceptualMatchService:
         cancellation_token: CancellationToken | None,
     ) -> dict[int, bytes]:
         """Compute or reuse audio signatures for all candidate files."""
-        candidate_ids = {f["id"] for a, b, _ in pairs for f in (a, b)}
-        by_id = {f["id"]: f for a, b, _ in pairs for f in (a, b)}
-        sigs: dict[int, bytes] = {}
-        pending: list[dict[str, Any]] = []
+        rows = [f for a, b, _ in pairs for f in (a, b)]
+        return self._ensure_audio_for_files(rows, result, cancellation_token)
 
-        for file_id in sorted(candidate_ids):
+    def _ensure_audio_for_files(
+        self,
+        file_rows: list[dict[str, Any]],
+        result: PerceptualMatchResult,
+        cancellation_token: CancellationToken | None,
+    ) -> dict[int, bytes]:
+        """Load or extract audio signatures for specific files.
+
+        Called lazily when a pair reaches VERY_LIKELY, because the audio gate
+        runs nowhere else. The cache stays per scan and per file, so a shared
+        file decodes once.
+        """
+        if not self.config.audio_enabled:
+            return {}
+        get_cached = getattr(self.repository, "get_audio_fingerprint", None)
+        upsert = getattr(self.repository, "upsert_audio_fingerprint", None)
+        by_id = {row["id"]: row for row in file_rows}
+        if get_cached is None or upsert is None:
+            return {file_id: self._audio[file_id] for file_id in by_id if file_id in self._audio}
+
+        pending: list[dict[str, Any]] = []
+        resolved = 0
+        for file_id in sorted(by_id):
+            if file_id in self._audio:
+                resolved += 1
+                continue
             file_row = by_id[file_id]
             # ffprobe already settled whether an audio track exists, so a
             # file without one costs nothing here: no ffmpeg spawn and no
@@ -2091,9 +2438,10 @@ class PerceptualMatchService:
             # skip the file forever (783 such rows in the reference DB had
             # a stream ffprobe could see).
             if not file_row.get("_audio_stream_count", 1):
-                sigs[file_id] = b""
+                self._audio[file_id] = b""
+                resolved += 1
                 continue
-            cached = self.repository.get_audio_fingerprint(file_id)
+            cached = get_cached(file_id)
             if (
                 cached
                 and cached["window_count"] > 0
@@ -2101,16 +2449,17 @@ class PerceptualMatchService:
                 and cached["mtime_ns"] == file_row["mtime_ns"]
                 and cached["algorithm_version"] == self._audio_version
             ):
-                sigs[file_id] = cached["signature"]
+                self._audio[file_id] = cached["signature"]
+                resolved += 1
             else:
                 pending.append(file_row)
 
-        total = len(candidate_ids)
+        total = len(by_id)
         for done, file_row, future in self._extract_in_pool(
             pending,
             lambda f: self._extract_audio(f, cancellation_token),
             cancellation_token,
-            initial_done=len(sigs),
+            initial_done=resolved,
         ):
             self._emit_progress(
                 ProgressEvent(
@@ -2130,7 +2479,7 @@ class PerceptualMatchService:
                 result.fingerprint_errors += 1
             if sig is None:
                 continue
-            self.repository.upsert_audio_fingerprint(
+            upsert(
                 file_row["id"],
                 self._audio_version,
                 n_windows,
@@ -2140,9 +2489,9 @@ class PerceptualMatchService:
                 file_row["mtime_ns"],
             )
             self.repository.commit()
-            sigs[file_row["id"]] = sig
+            self._audio[file_row["id"]] = sig
 
-        return sigs
+        return {file_id: self._audio[file_id] for file_id in by_id if file_id in self._audio}
 
     def _extract_audio(
         self,
@@ -2420,6 +2769,7 @@ class PerceptualMatchService:
         file_long: dict[str, Any],
         probe: OffsetProbeResult,
         result: PerceptualMatchResult,
+        cancellation_token: CancellationToken | None = None,
     ) -> None:
         """Persist the verdict of a confirmed timeline shift.
 
@@ -2450,6 +2800,7 @@ class PerceptualMatchService:
         # compared after applying it.
         audio_dist: float | None = None
         if classification == CLASS_VERY_LIKELY:
+            self._ensure_audio_for_files([file_short, file_long], result, cancellation_token)
             sig_s = self._audio.get(file_short["id"])
             sig_l = self._audio.get(file_long["id"])
             if sig_s and sig_l:
@@ -2578,6 +2929,7 @@ class PerceptualMatchService:
         is_trim: bool,
         fingerprints: dict[int, FingerprintData],
         result: PerceptualMatchResult,
+        cancellation_token: CancellationToken | None = None,
     ) -> None:
         """Compare two files and record evidence."""
         fp_a = fingerprints.get(file_a["id"])
@@ -2592,7 +2944,16 @@ class PerceptualMatchService:
             return
 
         if is_trim:
-            self._compare_trimmed(scan_id, file_a, file_b, fp_a, fp_b, duration_diff, result)
+            self._compare_trimmed(
+                scan_id,
+                file_a,
+                file_b,
+                fp_a,
+                fp_b,
+                duration_diff,
+                result,
+                cancellation_token,
+            )
             return
 
         # Corresponding-timeline comparison: pair each frame with the frame
@@ -2676,6 +3037,7 @@ class PerceptualMatchService:
         # files keep the visual verdict — no signal, no penalty
         audio_dist: float | None = None
         if classification == CLASS_VERY_LIKELY:
+            self._ensure_audio_for_files([file_a, file_b], result, cancellation_token)
             sig_a = self._audio.get(file_a["id"])
             sig_b = self._audio.get(file_b["id"])
             if sig_a and sig_b:
@@ -2728,6 +3090,7 @@ class PerceptualMatchService:
         fp_b: FingerprintData,
         duration_diff: float,
         result: PerceptualMatchResult,
+        cancellation_token: CancellationToken | None = None,
     ) -> None:
         """Align a duration-mismatched pair via dominant-offset voting.
 
@@ -2897,6 +3260,7 @@ class PerceptualMatchService:
             short_file, long_file = (
                 (file_a, file_b) if file_a["_duration"] <= file_b["_duration"] else (file_b, file_a)
             )
+            self._ensure_audio_for_files([short_file, long_file], result, cancellation_token)
             sig_s = self._audio.get(short_file["id"])
             sig_l = self._audio.get(long_file["id"])
             if sig_s and sig_l:

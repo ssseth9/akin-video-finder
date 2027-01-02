@@ -267,3 +267,32 @@ def test_the_sheet_renderer_uses_the_same_timestamps(fake, tmp_path):
     )
     expected = sheets.contact_sheet_timestamps(600.0)
     assert ffmpeg.timestamps() == expected
+
+
+def test_short_clip_renders_in_one_sequential_pass(tmp_path, fake):
+    ffmpeg = fake()
+    assert _render(tmp_path, seconds=10.0)
+
+    assert len(ffmpeg.calls) == 1
+    call = ffmpeg.calls[0]
+    assert call.count("-i") == 1
+    assert "-ss" not in call
+    graph = call[call.index("-filter_complex") + 1]
+    assert "select=gte(t" in graph
+    assert "xstack=inputs=12" in graph
+
+
+def test_short_clip_falls_back_when_sequential_pass_fails(tmp_path, fake, monkeypatch):
+    ffmpeg = fake()
+
+    def failing_first(args, timeout_seconds):
+        if "xstack=inputs=12" in " ".join(args) and "select=gte" in " ".join(args):
+            ffmpeg.calls.append(list(args))
+            ffmpeg.timeouts.append(timeout_seconds)
+            return subprocess.CompletedProcess(args, 1, b"", b"failed")
+        return ffmpeg(args, timeout_seconds)
+
+    monkeypatch.setattr(sheets, "run_ffmpeg_bounded", failing_first)
+    assert _render(tmp_path, seconds=10.0)
+    assert any("select=gte" in " ".join(call) for call in ffmpeg.calls)
+    assert any(call.count("-ss") > 0 for call in ffmpeg.calls)

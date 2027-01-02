@@ -208,3 +208,46 @@ class TestPreviewPhase:
         assert win.tabs.currentWidget() is win._result_container
         _drain(win, timeout=1.0)
         assert calls == []
+
+
+def test_exact_copies_share_one_sheet(tmp_path, qapp, monkeypatch):
+    calls = []
+
+    def fake_sheet(*args, **kwargs):
+        time.sleep(0.2)
+        calls.append(str(args[0]))
+        return True
+
+    monkeypatch.setattr(sheet_loader, "generate_contact_sheet", fake_sheet)
+    cfg = Config(roots=[RootConfig(path=str(tmp_path))])
+    cfg = replace(cfg, reporting=replace(cfg.reporting, output_directory=str(tmp_path / "reports")))
+    repo = DatabaseRepository(tmp_path / "exact.db")
+    scan_id = repo.create_scan("test")
+    root_id = repo.get_or_create_root(str(tmp_path), str(tmp_path).lower())
+    ids = []
+    for i in range(3):
+        video = tmp_path / f"v{i}.mp4"
+        video.write_bytes(b"same" if i < 2 else b"x")
+        ids.append(
+            repo.create_file(
+                root_id, str(video), str(video).lower(), video.name, ".mp4", 4, 1000 + i, scan_id
+            )
+        )
+    repo.create_pair_comparison(scan_id, ids[0], ids[1], "v", "EXACT", 1.0, 0.0, 12)
+    repo.create_pair_comparison(scan_id, ids[0], ids[2], "v", "EXACT", 1.0, 0.0, 12)
+    repo.commit()
+
+    win = gui_app.MainWindow(cfg, repo, tmp_path / "config.toml")
+    win.reload_data()
+    try:
+        assert win._sheet_source_id(ids[1]) == ids[0]
+        assert win._sheet_source_id(ids[2]) == ids[0]
+        win._on_scan_finished({"status": "completed"})
+
+        assert win._preview_total == 1
+        pending_file_ids = {entry[0] for entry in win.sheet_loader.pending.values()}
+        assert pending_file_ids == {ids[0]}
+        _drain(win)
+        assert win.tabs.isTabEnabled(win.tabs.indexOf(win._result_container)) is True
+    finally:
+        _close_window(win, repo)

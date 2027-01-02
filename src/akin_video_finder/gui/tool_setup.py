@@ -139,14 +139,14 @@ class VideoToolSetupDialog(QDialog):
         self._install_thread: WingetInstallThread | None = None
         self.setWindowTitle("FFmpeg setup")
         self.setModal(True)
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(600)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 16)
         layout.setSpacing(10)
 
         title = QLabel("FFmpeg setup")
-        title.setFont(font_px(15, 600))
+        title.setFont(font_px(20, 600))
         title.setStyleSheet(f"color:{token('text')}")
         layout.addWidget(title)
 
@@ -204,16 +204,12 @@ class VideoToolSetupDialog(QDialog):
         self.recheck_button.clicked.connect(self.recheck_requested.emit)
         actions.addWidget(self.recheck_button)
         actions.addStretch(1)
-        layout.addLayout(actions)
-
-        bottom = QHBoxLayout()
-        bottom.addStretch(1)
         self.close_button = QPushButton("Close")
         apply_button_role(self.close_button, "secondary")
         self.close_button.setAccessibleName("Close FFmpeg setup")
         self.close_button.clicked.connect(self._on_close_clicked)
-        bottom.addWidget(self.close_button)
-        layout.addLayout(bottom)
+        actions.addWidget(self.close_button)
+        layout.addLayout(actions)
 
         self.set_health(health)
 

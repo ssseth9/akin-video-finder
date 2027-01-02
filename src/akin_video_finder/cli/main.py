@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 import tempfile
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,11 @@ app = typer.Typer(
 )
 
 logger = logging.getLogger(__name__)
+
+# Every scan and GUI run appends to the same log file, so the handler rotates
+# at 5 MB. Three backups bound the set at roughly 20 MB.
+_LOG_MAX_BYTES = 5 * 1024 * 1024
+_LOG_BACKUP_COUNT = 3
 
 
 def _err(message: str) -> None:
@@ -69,6 +75,9 @@ def _make_console_safe() -> None:
 def setup_logging(level: str, file_path: str | None = None) -> None:
     """Setup logging configuration.
 
+    The file handler rotates at a size cap so the log does not grow without
+    limit across runs.
+
     Args:
         level: Logging level.
         file_path: Optional log file path.
@@ -77,7 +86,12 @@ def setup_logging(level: str, file_path: str | None = None) -> None:
     handlers: list[logging.Handler] = [logging.StreamHandler()]
 
     if file_path:
-        file_handler = logging.FileHandler(file_path, encoding="utf-8")
+        file_handler = RotatingFileHandler(
+            file_path,
+            maxBytes=_LOG_MAX_BYTES,
+            backupCount=_LOG_BACKUP_COUNT,
+            encoding="utf-8",
+        )
         handlers.append(file_handler)
 
     logging.basicConfig(
